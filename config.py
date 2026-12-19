@@ -6,6 +6,7 @@ All arbitrary values are centralized here for easy tracking and modification
 """
 
 import io
+import os
 import shutil
 import sys
 import threading
@@ -23,7 +24,7 @@ log = logging.getLogger(__name__)
 # APPLICATION METADATA
 # =============================================================================
 
-APP_VERSION = "1.6.2"                           # Application version
+APP_VERSION = "1.6.3"                           # Application version
 APP_USER_AGENT = f"Rose/{APP_VERSION}"  # User-Agent header for HTTP requests
 GAME_EXECUTABLE_NAMES = ("League of Legends.exe", "League of Legends (TM) Client.exe")
 
@@ -144,6 +145,34 @@ def get_config_float(section: str, option: str, fallback: float) -> float:
         return fallback
 
 
+def skins_enabled() -> bool:
+    """Whether Rose injects skins the account does not own ([General] skins,
+    on by default). Off, only the mods are injected and the client applies
+    the skin it was given (an owned one, or the default skin)."""
+    value = (get_config_option("General", "skins", "on") or "on").strip().lower()
+    return value not in ("off", "false", "0", "no")
+
+
+def mods_on_teammates() -> bool:
+    """Whether Rose writes the mods into the champions of the other players on
+    your team ([General] mods_on_teammates, on by default). Off, their WADs
+    stay as the game has them and they show the skins they chose; your own
+    champion and the other team's still get the mods."""
+    value = (get_config_option("General", "mods_on_teammates", "on") or "on").strip().lower()
+    return value not in ("off", "false", "0", "no")
+
+
+def own_aa_circle_kit() -> Optional[Path]:
+    """The own-skin AA circle kit ([General] own_aa_circle, a path; empty by
+    default): with one, your champion's attack range circle goes on the skin
+    you play (injection/wadalign/own_circle.py). None when unset or missing."""
+    value = (get_config_option("General", "own_aa_circle", "") or "").strip().strip('"')
+    if not value:
+        return None
+    path = Path(os.path.expandvars(value))
+    return path if path.is_file() else None
+
+
 def set_config_option(section: str, option: str, value: str) -> None:
     config_path = get_config_file_path()
     config = configparser.ConfigParser(interpolation=None)
@@ -231,7 +260,7 @@ SKIN_THRESHOLD_MS_DEFAULT = 300             # Time before loadout ends to write 
 # client time to confirm the base skin Rose forces (about a second in a
 # matchmade game, see injection.config.base_skin_tracker).
 INJECTION_THRESHOLD_MIN_S = 0.35
-INJECTION_THRESHOLD_MAX_S = 2.0
+INJECTION_THRESHOLD_MAX_S = 4.0  # a big mod's patch (the skill guides: ~1 s to write) after the skin's steps
 INJECTION_THRESHOLD_DEFAULT_S = 0.5
 
 

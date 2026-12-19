@@ -55,6 +55,139 @@ class InjectionTrigger:
         self.skin_scraper = skin_scraper
         self._last_refusal: Optional[tuple] = None
 
+    def auto_select_saved_mods(self) -> None:
+        """Select the saved map, font, announcer and other mods (mod_historic.json)
+        for the kinds the user has not picked yet, and put them in the mods
+        folder. Champ select's injection does it, and so does Swiftplay's,
+        which has no champ select."""
+        if self.injection_manager:
+            try:
+                from utils.core.mod_historic import load_mod_historic
+                from injection.mods.storage import ModStorageService
+
+                mod_storage = ModStorageService()
+                historic_mods = load_mod_historic()
+
+                # Helper function to auto-select a historic mod
+                def auto_select_historic_mod(mod_type: str, category_attr: str):
+                    if not self.injection_manager:
+                        return
+
+                    injector = self.injection_manager.injector
+                    if not injector:
+                        return
+
+                    # For category-mods selection, historic data is stored per category key
+                    # (ui/voiceover/loading_screen/vfx/sfx/others). We treat them together here.
+                    if mod_type == "other":
+                        historic_paths = self._other_mod_paths_per_category(historic_mods)
+                        if not historic_paths:
+                            return
+
+                        # Check if already selected
+                        selected_other_mods = getattr(self.state, 'selected_other_mods', None)
+                        if selected_other_mods and len(selected_other_mods) > 0:
+                            return
+
+                        valid_other_mods = []
+                        for historic_path_item in historic_paths:
+                            try:
+                                # Category mods are stored as relative paths like "vfx/...", "ui/...", etc.
+                                # Infer category from the first path segment so ALL categories work.
+                                category_id = self._other_mod_category(mod_storage, historic_path_item)
+                                selected_mod = self._find_saved_mod(mod_storage, category_id, historic_path_item)
+                                if not selected_mod:
+                                    log.debug(f"[HISTORIC] Historic other mod not found in storage: {historic_path_item}")
+                                    continue
+
+                                if not selected_mod["source"].available:
+                                    log.info(f"[HISTORIC] Historic other mod not available (deleted), ignoring: {selected_mod['relative_path']}")
+                                    continue
+
+                                mod_dest = selected_mod["source"].put(injector.mods_dir)
+                                log.info(f"[HISTORIC] Prepared other mod: {mod_dest}")
+
+                                # Add to valid mods list
+                                valid_other_mods.append(selected_mod)
+
+                                log.info(f"[HISTORIC] Auto-selected historic other mod: {selected_mod['mod_name']}")
+                            except Exception as e:
+                                log.warning(f"[HISTORIC] Failed to auto-select historic other mod {historic_path_item}: {e}")
+                                import traceback
+                                log.debug(f"[HISTORIC] Traceback: {traceback.format_exc()}")
+
+                        # Store all valid other mods in shared state
+                        if valid_other_mods:
+                            self.state.selected_other_mods = valid_other_mods
+                            log.info(f"[HISTORIC] Auto-selected {len(valid_other_mods)} historic other mod(s)")
+
+                        # Update historic if some mods were missing
+                        if len(valid_other_mods) != len(historic_paths):
+                            try:
+                                from utils.core.mod_historic import write_historic_mod
+                                if valid_other_mods:
+                                    valid_paths = [mod["relative_path"] for mod in valid_other_mods]
+                                    write_historic_mod("other", valid_paths)
+                                else:
+                                    from utils.core.mod_historic import clear_historic_mod
+                                    clear_historic_mod("other")
+                            except Exception as e:
+                                log.debug(f"[HISTORIC] Failed to update historic other mods: {e}")
+
+                        return
+
+                    # For other mod types (map, font, announcer), handle single mod
+                    historic_path = historic_mods.get(mod_type)
+                    if not historic_path:
+                        return
+
+                    # Check if already selected
+                    selected_attr = f'selected_{mod_type}_mod'
+                    if getattr(self.state, selected_attr, None):
+                        return
+
+                    try:
+                        # Find the mod in this category by matching relative path
+                        selected_mod = self._find_saved_mod(
+                            mod_storage, getattr(mod_storage, category_attr), historic_path
+                        )
+                        if not selected_mod:
+                            log.debug(f"[HISTORIC] Historic {mod_type} mod not found in storage: {historic_path}")
+                            return
+
+                        if not selected_mod["source"].available:
+                            log.info(f"[HISTORIC] Historic {mod_type} mod not available (deleted), ignoring: {selected_mod['relative_path']}")
+                            # Clear the historic mod entry since the mod no longer exists
+                            try:
+                                from utils.core.mod_historic import clear_historic_mod
+                                clear_historic_mod(mod_type)
+                                log.debug(f"[HISTORIC] Cleared historic {mod_type} mod entry")
+                            except Exception as e:
+                                log.debug(f"[HISTORIC] Failed to clear historic {mod_type} mod entry: {e}")
+                            return
+
+                        mod_dest = selected_mod["source"].put(injector.mods_dir)
+                        log.info(f"[HISTORIC] Prepared {mod_type} mod: {mod_dest}")
+
+                        # Store selected mod in shared state
+                        setattr(self.state, selected_attr, selected_mod)
+
+                        log.info(f"[HISTORIC] Auto-selected historic {mod_type} mod: {selected_mod['mod_name']}")
+                    except Exception as e:
+                        log.warning(f"[HISTORIC] Failed to auto-select historic {mod_type} mod: {e}")
+                        import traceback
+                        log.debug(f"[HISTORIC] Traceback: {traceback.format_exc()}")
+
+                # Auto-select each historic mod type
+                auto_select_historic_mod("map", "CATEGORY_MAPS")
+                auto_select_historic_mod("font", "CATEGORY_FONTS")
+                auto_select_historic_mod("announcer", "CATEGORY_ANNOUNCERS")
+                auto_select_historic_mod("other", "CATEGORY_OTHERS")
+            except Exception as e:
+                log.warning(f"[HISTORIC] Failed to auto-select historic mods: {e}")
+                import traceback
+                log.debug(f"[HISTORIC] Traceback: {traceback.format_exc()}")
+
     def _warn_refusal_once(self, reason: str, skin_id, champion_id) -> None:
         """Warn about a refused injection once per skin/champion pair.
 
@@ -181,6 +314,17 @@ class InjectionTrigger:
         3. Selected chroma on top of UI hovered skin
         4. Fallback: Parse from resolved injection name
         """
+        from config import skins_enabled
+        if not skins_enabled():
+            # Skins off: the champion's default skin, as if picked, so only
+            # the mods are injected and the client keeps the skin it was given
+            champion_id = self.state.locked_champ_id or self.state.hovered_champ_id
+            hovered = self.state.last_hovered_skin_id
+            base = (int(champion_id) * 1000 if champion_id
+                    else (int(hovered) // 1000) * 1000 if hovered else None)
+            log.info(f"[INJECT] Skins are off (config skins = off): no skin injected (skinId={base})")
+            return base, base, False, False
+
         ui_skin_id = self.state.last_hovered_skin_id
         historic_active = getattr(self.state, 'historic_mode_active', False)
         historic_skin_id = getattr(self.state, 'historic_skin_id', None)
@@ -500,133 +644,7 @@ class InjectionTrigger:
             
             # Auto-select saved mods (map, font, announcer, other) if not already selected
             # (These were previously only initialized when the Custom Mods UI was opened.)
-            if self.injection_manager:
-                try:
-                    from utils.core.mod_historic import load_mod_historic
-                    from injection.mods.storage import ModStorageService
-
-                    mod_storage = ModStorageService()
-                    historic_mods = load_mod_historic()
-
-                    # Helper function to auto-select a historic mod
-                    def auto_select_historic_mod(mod_type: str, category_attr: str):
-                        if not self.injection_manager:
-                            return
-
-                        injector = self.injection_manager.injector
-                        if not injector:
-                            return
-
-                        # For category-mods selection, historic data is stored per category key
-                        # (ui/voiceover/loading_screen/vfx/sfx/others). We treat them together here.
-                        if mod_type == "other":
-                            historic_paths = self._other_mod_paths_per_category(historic_mods)
-                            if not historic_paths:
-                                return
-
-                            # Check if already selected
-                            selected_other_mods = getattr(self.state, 'selected_other_mods', None)
-                            if selected_other_mods and len(selected_other_mods) > 0:
-                                return
-
-                            valid_other_mods = []
-                            for historic_path_item in historic_paths:
-                                try:
-                                    # Category mods are stored as relative paths like "vfx/...", "ui/...", etc.
-                                    # Infer category from the first path segment so ALL categories work.
-                                    category_id = self._other_mod_category(mod_storage, historic_path_item)
-                                    selected_mod = self._find_saved_mod(mod_storage, category_id, historic_path_item)
-                                    if not selected_mod:
-                                        log.debug(f"[HISTORIC] Historic other mod not found in storage: {historic_path_item}")
-                                        continue
-
-                                    if not selected_mod["source"].available:
-                                        log.info(f"[HISTORIC] Historic other mod not available (deleted), ignoring: {selected_mod['relative_path']}")
-                                        continue
-
-                                    mod_dest = selected_mod["source"].put(injector.mods_dir)
-                                    log.info(f"[HISTORIC] Prepared other mod: {mod_dest}")
-
-                                    # Add to valid mods list
-                                    valid_other_mods.append(selected_mod)
-
-                                    log.info(f"[HISTORIC] Auto-selected historic other mod: {selected_mod['mod_name']}")
-                                except Exception as e:
-                                    log.warning(f"[HISTORIC] Failed to auto-select historic other mod {historic_path_item}: {e}")
-                                    import traceback
-                                    log.debug(f"[HISTORIC] Traceback: {traceback.format_exc()}")
-
-                            # Store all valid other mods in shared state
-                            if valid_other_mods:
-                                self.state.selected_other_mods = valid_other_mods
-                                log.info(f"[HISTORIC] Auto-selected {len(valid_other_mods)} historic other mod(s)")
-
-                            # Update historic if some mods were missing
-                            if len(valid_other_mods) != len(historic_paths):
-                                try:
-                                    from utils.core.mod_historic import write_historic_mod
-                                    if valid_other_mods:
-                                        valid_paths = [mod["relative_path"] for mod in valid_other_mods]
-                                        write_historic_mod("other", valid_paths)
-                                    else:
-                                        from utils.core.mod_historic import clear_historic_mod
-                                        clear_historic_mod("other")
-                                except Exception as e:
-                                    log.debug(f"[HISTORIC] Failed to update historic other mods: {e}")
-
-                            return
-
-                        # For other mod types (map, font, announcer), handle single mod
-                        historic_path = historic_mods.get(mod_type)
-                        if not historic_path:
-                            return
-
-                        # Check if already selected
-                        selected_attr = f'selected_{mod_type}_mod'
-                        if getattr(self.state, selected_attr, None):
-                            return
-
-                        try:
-                            # Find the mod in this category by matching relative path
-                            selected_mod = self._find_saved_mod(
-                                mod_storage, getattr(mod_storage, category_attr), historic_path
-                            )
-                            if not selected_mod:
-                                log.debug(f"[HISTORIC] Historic {mod_type} mod not found in storage: {historic_path}")
-                                return
-
-                            if not selected_mod["source"].available:
-                                log.info(f"[HISTORIC] Historic {mod_type} mod not available (deleted), ignoring: {selected_mod['relative_path']}")
-                                # Clear the historic mod entry since the mod no longer exists
-                                try:
-                                    from utils.core.mod_historic import clear_historic_mod
-                                    clear_historic_mod(mod_type)
-                                    log.debug(f"[HISTORIC] Cleared historic {mod_type} mod entry")
-                                except Exception as e:
-                                    log.debug(f"[HISTORIC] Failed to clear historic {mod_type} mod entry: {e}")
-                                return
-
-                            mod_dest = selected_mod["source"].put(injector.mods_dir)
-                            log.info(f"[HISTORIC] Prepared {mod_type} mod: {mod_dest}")
-
-                            # Store selected mod in shared state
-                            setattr(self.state, selected_attr, selected_mod)
-
-                            log.info(f"[HISTORIC] Auto-selected historic {mod_type} mod: {selected_mod['mod_name']}")
-                        except Exception as e:
-                            log.warning(f"[HISTORIC] Failed to auto-select historic {mod_type} mod: {e}")
-                            import traceback
-                            log.debug(f"[HISTORIC] Traceback: {traceback.format_exc()}")
-
-                    # Auto-select each historic mod type
-                    auto_select_historic_mod("map", "CATEGORY_MAPS")
-                    auto_select_historic_mod("font", "CATEGORY_FONTS")
-                    auto_select_historic_mod("announcer", "CATEGORY_ANNOUNCERS")
-                    auto_select_historic_mod("other", "CATEGORY_OTHERS")
-                except Exception as e:
-                    log.warning(f"[HISTORIC] Failed to auto-select historic mods: {e}")
-                    import traceback
-                    log.debug(f"[HISTORIC] Traceback: {traceback.format_exc()}")
+            self.auto_select_saved_mods()
 
             # Check if any mods are selected (skin, map, font, announcer, or other)
             selected_map_mod = getattr(self.state, 'selected_map_mod', None)

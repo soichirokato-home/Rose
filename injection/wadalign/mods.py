@@ -50,7 +50,9 @@ Borrowed slots are Global.wad.client's Teamfight Tactics and Little Legends
 assets (host_slots.json, scripts/build_host_slots.py), which no Summoner's Rift,
 ARAM or Arena game loads, the fonts of the languages the client is not in
 (font_hosts: several MB each, for a mesh or a voice pack), and the slots a
-custom skin frees. A mod made for
+custom skin frees (a mod of several champions frees those of the champions
+whose every skin BIN it replaces; no slot a BIN the game still reads names).
+A mod made for
 another language's WADs (Map11.ja_JP) goes into the client's own (Map11.fr_FR):
 the paths inside are the same.
 
@@ -153,10 +155,31 @@ _EXT_OF_MAGIC = {b"TEX\x00": "tex", b"DDS ": "dds", b"r3d2": "anm", b"PROP": "bi
 
 VFX_CLASS = fnv1a("VfxSystemDefinitionData")
 # What a map's BIN keeps in its own slot whatever is hosted: the game reads it
-# before following the BIN's links (it crashes entering the game otherwise)
-_KEEP_IN_PLACE = {fnv1a("MapSkin"), fnv1a("GameModeMapData")}
+# before following the BIN's links (it crashes entering the game otherwise).
+# A champion's CharacterRecord too: hosted, its ability icons were missing in game
+_KEEP_IN_PLACE = {fnv1a("MapSkin"), fnv1a("GameModeMapData"), fnv1a("CharacterRecord")}
 # Each map's main BIN (data/maps/shipping/mapN/mapN.bin): never hosted whole
 MAP_BINS = {path_hash(f"data/maps/shipping/map{n}/map{n}.bin") for n in range(100)}
+
+
+def _champion_of(wad: str) -> Optional[str]:
+    """The champion whose WAD *wad* is (Ashe for Champions/Ashe.wad.client and
+    Ashe.ja_JP.wad.client), lowercased; None for any other WAD. The game opens
+    a champion's WADs only when that champion is in the game."""
+    parts = wad.replace("\\", "/").rsplit("/", 2)
+    if len(parts) < 2 or parts[-2].lower() != "champions":
+        return None
+    return parts[-1].split(".", 1)[0].lower()
+
+
+def _slot_reachable(slot_wad: str, owner: Optional[str]) -> bool:
+    """Whether a file of *owner*'s WADs (a champion, lowercased; None: no
+    champion's) may be hosted in a slot of *slot_wad*: a slot of a champion's
+    WAD holds only that champion's files. Hosted in another champion's WAD it
+    is not found when that champion is not in the game, and a mod for every
+    champion crashed entering the game, its BINs' hosted objects missing."""
+    champion = _champion_of(slot_wad) if slot_wad else None
+    return champion is None or champion == owner
 
 
 @dataclass
@@ -712,6 +735,32 @@ def bin_hash_refs(wad_path: str, toc: dict, hashes: Set[int], check=lambda: None
     return found
 
 
+def bin_hash_namers(wad_path: str, toc: dict, hashes: Set[int], check=lambda: None) -> Dict[int, Set[int]]:
+    """bin_hash_refs with the BINs naming each: {hash: {BIN path hash}}."""
+    wanted = wanted_hashes(hashes)
+    found: Dict[int, Set[int]] = {}
+    with open(wad_path, "rb") as f:
+        for bin_ph, e in toc.items():
+            if e["type"] != 3 or e["usz"] > _MAX_SCANNED_BIN:
+                continue
+            f.seek(e["off"])
+            chunk = f.read(e["csz"])
+            if len(chunk) < 4 or _starts_with(chunk) != b"PROP":
+                continue
+            check()
+            try:
+                data = decompress(chunk)
+            except Exception:  # noqa: BLE001 - not a zstd chunk Rose can read: not a BIN
+                continue
+            for _at, h in hash_offsets(data, wanted):
+                found.setdefault(int(h), set()).add(bin_ph)
+    return found
+
+
+# Files of a skin the client may read by their name alone, not through a BIN
+# of the game: its loading screen art, chroma previews, icons
+_READ_BY_NAME = re.compile(r"loadscreen|chromapreview|/hud/|icon", re.I)
+
 _FONT_FILE = re.compile(r"\.(?:ttf|otf|ttc)$", re.I)
 _FONTS_BIN = "ux/fonts"  # the game's fonts, per language
 _FONT_WADS = ("UI.wad.client", "Bootstrap.windows.wad.client")  # both ship the fonts
@@ -774,6 +823,8 @@ def font_hosts(builder) -> Tuple[List[Tuple[str, int, dict, str]], Dict[Tuple[st
     differ is not borrowed. None when the fonts' description cannot be read."""
     from .build import _wkey
 
+    return [], {}  # test: borrow no font slot
+
     wads = [w for w in (builder.game_wad(n) for n in _FONT_WADS) if w]
     locales = builder.client_locales()
     if not wads or not locales:
@@ -817,6 +868,14 @@ def font_hosts(builder) -> Tuple[List[Tuple[str, int, dict, str]], Dict[Tuple[st
     return rows, twins
 
 
+# Folders of host_slots.json that League's own games read: TFT's rarity gems
+# are the content rarity icons of the loading screen's player cards (UI.wad's
+# LoadingScreen_PlayerCard), shown for some players' skins only. Little
+# Legends' loot art is left out too: modes that show other players' Little
+# Legends may read it in game, and the other folders hold every mod set alone
+_HOSTS_THE_GAME_READS = ("assets/ux/tft/outofgame/", "assets/loot/companions/")
+
+
 class HostPool:
     """The slots a custom mod's files may borrow: Global.wad.client's
     (host_slots.json, checked against the game's table), plus those a placer
@@ -830,6 +889,8 @@ class HostPool:
             paths = []
         self.slots: List[Tuple[str, int, dict, str]] = []
         for p in paths:
+            if p.lower().startswith(_HOSTS_THE_GAME_READS):
+                continue
             ph = path_hash(p)
             e = global_toc.get(ph)
             if e and e["type"] == 3 and not e["dup"] and e["off"] not in shared_offsets:
@@ -877,30 +938,40 @@ class HostPool:
             self._by_ext[ext] = ([r[2]["usz"] for r in rows], rows)
 
     def candidates(self, size: int, frame_len: int, free, ext: Optional[str] = None,
-                   head: bytes = b"", side: Optional[int] = None) -> Iterable[Tuple[str, int, dict, str]]:
+                   head: bytes = b"", side: Optional[int] = None,
+                   owner: Optional[str] = None) -> Iterable[Tuple[str, int, dict, str]]:
         """Free slots (*free*(WAD, path hash)) that hold *size* bytes whose frame
         is *frame_len* bytes, smallest first: those of extension *ext* first,
         then any other. An uncompressed slot holds the file itself, when its
         kind (*head*: its first bytes) allows it (raw_slot_takes). With a
         *side*, the slots of that side come first, the other side's only after
-        (when its own has none left that holds the file)."""
+        (when its own has none left that holds the file). A champion's WAD
+        lends its slots to that champion's files only (*owner*, _slot_reachable),
+        and they come before any other: its WAD is loaded only when the
+        champion plays, and the slots its skins no longer use are ones no BIN
+        the game reads names, where Global's are only thought unread."""
         need = frame_len + 8
         order = ([ext] if ext and ext in self._by_ext else []) + [""]
-        for own in ((True, False) if side is not None else (None,)):
-            for n, key in enumerate(order):
-                sizes, rows = self._by_ext[key]
-                for p, ph, e, wad, budget in rows[bisect.bisect_left(sizes, size):]:
-                    if n and ext and p.lower().endswith("." + ext):
-                        continue
-                    if own is not None and self.on_side(wad, ph, side) != own:
-                        continue
-                    if e["type"] == 0:
-                        if head[:4] in _RAW_UNSAFE or size + RAW_ROOM > e["usz"]:
+        for home in ((True, False) if owner else (None,)):
+            for own in ((True, False) if side is not None else (None,)):
+                for n, key in enumerate(order):
+                    sizes, rows = self._by_ext[key]
+                    for p, ph, e, wad, budget in rows[bisect.bisect_left(sizes, size):]:
+                        if home is not None and (_champion_of(wad) == owner) != home:
                             continue
-                    elif budget < need:
-                        continue
-                    if free(wad, ph):
-                        yield p, ph, e, wad
+                        if n and ext and p.lower().endswith("." + ext):
+                            continue
+                        if own is not None and self.on_side(wad, ph, side) != own:
+                            continue
+                        if not _slot_reachable(wad, owner):
+                            continue
+                        if e["type"] == 0:
+                            if head[:4] in _RAW_UNSAFE or size + RAW_ROOM > e["usz"]:
+                                continue
+                        elif budget < need:
+                            continue
+                        if free(wad, ph):
+                            yield p, ph, e, wad
 
 
 def _is_sound_pack(data: bytes) -> bool:
@@ -937,6 +1008,9 @@ class ModPlacer:
         self.used_slots = used_slots
         self.held_by_others: Set[Tuple[str, int]] = set()  # its files a package placed before it changes
         self.label = label
+        # Whether it borrows the slots of the files the skins it replaces no
+        # longer name (_freed_slots: seconds of reading the shared BINs)
+        self.borrow_freed = True
         self.chunks: List[Tuple[str, dict, bytes]] = []
         # Hosted files whose slot is chosen and whose bytes are made at the end,
         # in parallel: (WAD, slot, payload, key, dummy index, the slot's path hash)
@@ -1046,15 +1120,16 @@ class ModPlacer:
             for k, n in zip(todo, pool.map(lambda d: len(make_frame(d, 3, len(d))), todo.values())):
                 self._frames[k] = n
 
-    def _host_later(self, data: bytes, key: str, ext: Optional[str] = None) -> Optional[str]:
+    def _host_later(self, data: bytes, key: str, ext: Optional[str] = None,
+                    owner: Optional[str] = None) -> Optional[str]:
         """A borrowed slot for *data*, its bytes made later (finish): its path,
         or None when none holds it. The slot is one its padded frame surely fits."""
         if not self.defer:
-            return self._host(data, key, ext)
+            return self._host(data, key, ext, owner)
         frame_len = self._frame_len(data)
         dummy_index = 1000 * (len(self.chunks) + len(self._deferred) + 1)
         for path, ph, slot, wad in self._hosts().candidates(len(data), frame_len, self._free, ext, data[:4],
-                                                             self.side):
+                                                             self.side, owner):
             # Zero padding adds a few bytes per 128 KiB block, and changes how the
             # file's last block compresses (at most 216 B over 3,800 mods' files)
             margin = 512 + 8 * ((slot["usz"] - len(data)) // (128 * 1024) + 1)
@@ -1083,14 +1158,16 @@ class ModPlacer:
             self.chunks.append((wad, slot, aligned))
             self._write_twins(wad, ph, aligned)
 
-    def _host(self, data: bytes, key: str, ext: Optional[str] = None) -> Optional[str]:
+    def _host(self, data: bytes, key: str, ext: Optional[str] = None,
+              owner: Optional[str] = None) -> Optional[str]:
         """Write *data* into a borrowed slot; its path, or None when none holds it.
-        A slot of the file's own extension (*ext*) is preferred."""
+        A slot of the file's own extension (*ext*) is preferred. *owner*: the
+        champion whose WADs the file belongs to (_slot_reachable)."""
         frame_len = self._frame_len(data)  # a slot that holds this always takes the file
         # Its padding objects never share a path with the BIN linking it, nor a sibling part
         dummy_index = 1000 * (len(self.chunks) + 1)
         for path, ph, slot, wad in self._hosts().candidates(len(data), frame_len, self._free, ext, data[:4],
-                                                             self.side):
+                                                             self.side, owner):
             try:
                 self._write(wad or self.b.global_wad, slot, data, f"{key}|{ph}", dummy_index)
             except ValueError:
@@ -1122,27 +1199,36 @@ class ModPlacer:
             else:
                 log.warning(f"[WADALIGN] {self.label}: left out {f.ph:#018x}: it does not fit and nothing names it")
 
-    def _host_smaller(self, data: bytes, key: str, name: str, ext: Optional[str]) -> Optional[str]:
+    def _owner(self, wads: Iterable[str]) -> Optional[str]:
+        """The champion all of *wads* (game WAD paths, or a package's WAD names)
+        belong to; None when they are not all one champion's (Global hosts them)."""
+        owners = {_champion_of(self.b.game_wad(w) or w) if not os.path.isabs(w) else _champion_of(w)
+                  for w in wads}
+        return owners.pop() if len(owners) == 1 else None
+
+    def _host_smaller(self, data: bytes, key: str, name: str, ext: Optional[str],
+                      owner: Optional[str] = None) -> Optional[str]:
         """A borrowed slot for a smaller size of the texture *data* (its largest
         sizes left out), when no slot holds it whole; None otherwise."""
         for smaller, w, h in smaller_textures(data):
-            host = self._host_file(smaller, key, name, ext)
+            host = self._host_file(smaller, key, name, ext, owner)
             if host is not None:
                 log.info(f"[WADALIGN] {self.label}: {name} too big for any slot: written at {w}x{h} "
                          "(at a lower resolution)")
                 return host
         return None
 
-    def _host_file(self, data: bytes, key: str, name: str, ext: Optional[str]) -> Optional[str]:
+    def _host_file(self, data: bytes, key: str, name: str, ext: Optional[str],
+                   owner: Optional[str] = None) -> Optional[str]:
         """A borrowed slot for the file *name*: a Wwise bank's is one of its kind
         (_host_bank) and nothing else. In game, an events bank in a slot of
         another kind loaded no event, and an audio bank in a font's slot played
         no sound, the game's own banks included."""
         if data[:4] == b"BKHD":
-            return self._host_bank(data, name, "mod|bank")
-        return self._host_later(data, key, ext)
+            return self._host_bank(data, name, "mod|bank", owner)
+        return self._host_later(data, key, ext, owner)
 
-    def _host_bank(self, data: bytes, name: str, key: str) -> Optional[str]:
+    def _host_bank(self, data: bytes, name: str, key: str, owner: Optional[str] = None) -> Optional[str]:
         """A Wwise bank in a borrowed slot of its kind (_bank_kind), the smallest
         that holds it: the slot of the same file name first (the one its skin
         frees), then the others its skins free, then other skins' of its
@@ -1157,8 +1243,8 @@ class ModPlacer:
         kind = _bank_kind(name)
         base = name.lower().rsplit("/", 1)[-1]
         tiers: List[Tuple[int, Tuple[str, int, dict, str]]] = []
-        tiers += [(0, r) for r in self._hosts().slots if r[0].lower().endswith(kind)]
-        tiers += [(1, r) for r in self._lent_banks if r[0].lower().endswith(kind)]
+        tiers += [(0, r) for r in self._hosts().slots if r[0].lower().endswith(kind) and _slot_reachable(r[3], owner)]
+        tiers += [(1, r) for r in self._lent_banks if r[0].lower().endswith(kind) and _slot_reachable(r[3], owner)]
         if kind in _BANK_KINDS:
             for rel, path in MAP_EVENTS_DONORS.get(self.b.map_id, []):
                 path = path[:-len("_events.bnk")] + kind
@@ -1209,7 +1295,10 @@ class ModPlacer:
            game modes there (the game reads them before it follows links), and
            particle definitions are most of its size;
         3. its biggest objects hosted, until the rest fits;
-        4. every object hosted, its slot only linking them (not for a map's BIN).
+        4. every object hosted, its slot only linking them (not for a map's BIN;
+           a champion's CharacterRecord stays, _KEEP_IN_PLACE).
+
+        Hosted objects go in Global, or in a slot of the same champion's WADs.
         """
         try:
             self._write(wad, slot, data, f"mod|bin|{ph}")
@@ -1233,8 +1322,8 @@ class ModPlacer:
             size += len(objects[i][1]) + 8
         if moved and sorted(moved) != sorted(vfx):
             plans.append(moved)
-        if ph not in MAP_BINS:
-            plans.append(list(range(len(objects))))
+        if ph not in MAP_BINS and movable and sorted(movable) not in [sorted(p) for p in plans]:
+            plans.append(movable)
         for plan in plans:
             self.b.check()
             if self._host_objects(wad, ph, slot, pb, objects, set(plan)):
@@ -1253,7 +1342,7 @@ class ModPlacer:
             written = len(self.chunks)
             links = []
             for part in split_prop(part_bin, parts):
-                host = self._host(part, f"mod|binpart|{ph}")
+                host = self._host(part, f"mod|binpart|{ph}", owner=self._owner([wad]))
                 if host is None:
                     break
                 links.append(host)
@@ -1430,7 +1519,8 @@ class ModPlacer:
         return None
 
     def _freed_slots(self, mod: Dict[int, bytes], follow: Dict[int, int],
-                     champions: Set[str]) -> Tuple[List[Tuple[str, int, dict, str]], List[Tuple[str, int, dict, str]]]:
+                     champions: Set[str], several: bool = False,
+                     ) -> Tuple[List[Tuple[str, int, dict, str]], List[Tuple[str, int, dict, str]]]:
         """Slots of a champion's WADs the game's versions of the skin BINs this
         mod replaces name (through their links and references), and its own
         versions do not: nothing loads them while its skin is played. Only
@@ -1438,16 +1528,33 @@ class ModPlacer:
         BINs, and only slots no package took. *follow*: the mod's copies of
         game files, and the game files they stand for.
 
+        A slot is not freed either when a BIN the game still reads names it:
+        one of the champion's own the mod's skins did not stop reaching (a BIN
+        no skin reaches counts as read), or any of Global's, the map's or
+        Common's (Mayhem's map names some skins' meshes).
+
         With them, the sound bank slots of the same WADs that its versions do
         not reach either (other skins' banks, as the skin rules lend): kept
-        apart, for its banks only."""
+        apart, for its banks only.
+
+        *several*: the mod has files of several champions, so other players
+        play them: a champion lends slots only when the mod replaces its every
+        skin BIN, and then no sound bank nor a file the client may read by its
+        name alone (_READ_BY_NAME)."""
         out: List[Tuple[str, int, dict, str]] = []
         lent: List[Tuple[str, int, dict, str]] = []
+        pending: List[Tuple[str, List[str], List[Tuple[str, int, dict, str]], Set[int]]] = []
         for champion, wads in self.b.champion_wads(champions).items():
             roots = [h for n in range(256)
                      if (h := path_hash(f"data/characters/{champion}/skins/skin{n}.bin")) in mod]
             if not roots:
                 continue
+            if several:
+                skins = {h for w in wads for h in self.b._slots(w)[0] if h in self._skin_bins(champion)}
+                if not skins <= set(roots):
+                    log.debug(f"[WADALIGN] {self.label}: {champion}: {len(skins - set(roots))} skin BIN(s) "
+                              "of the game's stay: it lends no slot")
+                    continue
             scan = wads + [self.b.global_wad]
             tocs = [(w, self.b._slots(w)[0]) for w in scan]
             known: Set[int] = set(mod)
@@ -1477,6 +1584,8 @@ class ModPlacer:
                 return game_bin(ph)
             before, names = _reach(roots, game_bin, known, {}, self.b.check)
             after, _ = _reach(roots, mod_bin, known, follow, self.b.check)
+            unread = before - after  # BINs among them: no skin reaches them now
+            mine: List[Tuple[str, int, dict, str]] = []
             for w in wads:
                 toc, shared = self.b._slots(w)
                 for ph in before - after:
@@ -1485,13 +1594,19 @@ class ModPlacer:
                             or e["dup"] or e["off"] in shared or e["type"] not in (0, 3)
                             or (self._wkey(w), ph) in self.used_slots):
                         continue
-                    out.append((name, ph, e, w))
+                    if several and (name.lower().endswith(_BANK_KINDS) or _READ_BY_NAME.search(name)):
+                        continue
+                    mine.append((name, ph, e, w))
+            if mine:
+                pending.append((champion, wads, mine, unread | set(mod)))
+            if several:
+                continue
             # Other skins' banks: named by the champion's BINs, reached by none of its versions
             named: Dict[int, str] = {}
             for w in wads:
                 for ph, refs in bin_index(w, self.b._slots(w)[0], self.b.check).items():
                     named.setdefault(ph, refs[0][1])
-            freed_here = {(r[3], r[1]) for r in out}
+            freed_here = {(r[3], r[1]) for r in mine}
             for w in wads:
                 toc, shared = self.b._slots(w)
                 for ph, e in toc.items():
@@ -1501,7 +1616,65 @@ class ModPlacer:
                             or (self._wkey(w), ph) in self.used_slots):
                         continue
                     lent.append((name, ph, e, w))
+        # Global's, the map's and Common's BINs are read in every game: read once for all
+        read = self._named_by_shared_bins({r[1] for _c, _w, mine, _u in pending for r in mine})
+        for champion, wads, mine, unread in pending:
+            hashes = {r[1] for r in mine} - read
+            still = read | self._named_by_own_bins(hashes, wads, unread)
+            kept = [r for r in mine if r[1] not in still]
+            if len(kept) < len(mine):
+                log.debug(f"[WADALIGN] {self.label}: {champion}: {len(mine) - len(kept)} slot(s) its skins "
+                          "no longer use are named by BINs the game still reads: not lent")
+            out += kept
         return out, lent
+
+    def _skin_bins(self, champion: str) -> Set[int]:
+        """The path hashes a champion's skin BINs would have (skin0 to skin255)."""
+        return {path_hash(f"data/characters/{champion}/skins/skin{n}.bin") for n in range(256)}
+
+    def _shared_bin_wads(self) -> List[str]:
+        """The WADs of every game whose BINs may name a champion's files: Global
+        (and its languages'), the map's and Common's (any map's when the map is
+        not known)."""
+        final = Path(self.b.final_dir)
+        wads = [self.b.global_wad] + [str(p) for p in final.glob("Global.*.wad.client")]
+        shipping = final / "Maps" / "Shipping"
+        prefixes = (f"map{self.b.map_id}.", "common.") if self.b.map_id is not None else ("",)
+        wads += [str(p) for p in shipping.glob("*.wad.client") if p.name.lower().startswith(prefixes)]
+        return list(dict.fromkeys(os.path.abspath(w) for w in wads))
+
+    def _named_by_shared_bins(self, hashes: Set[int]) -> Set[int]:
+        """Of *hashes*, those a BIN of _shared_bin_wads names, by text or by hash."""
+        found: Set[int] = set()
+        if not hashes:
+            return found
+        for w in self._shared_bin_wads():
+            toc = self.b._slots(w)[0]
+            index = bin_index(w, toc, self.b.check)
+            found.update(h for h in hashes if h in index)
+            if hashes - found:
+                found |= bin_hash_refs(w, toc, hashes - found, self.b.check)
+        return found
+
+    def _named_by_own_bins(self, hashes: Set[int], wads: List[str], unread: Set[int]) -> Set[int]:
+        """Of *hashes*, those a BIN of *wads* names, by text or by hash, that is
+        not in *unread* (BINs no skin reaches any more, and those the mod
+        replaces): a BIN no skin reaches at all may be read another way."""
+        found: Set[int] = set()
+        if not hashes:
+            return found
+        for w in wads:
+            toc = self.b._slots(w)[0]
+            index = bin_index(w, toc, self.b.check)
+            for h in hashes:
+                if any(b not in unread for b, _s in index.get(h, ())):
+                    found.add(h)
+            rest = hashes - found
+            if rest:
+                for h, bins in bin_hash_namers(w, toc, rest, self.b.check).items():
+                    if bins - unread:
+                        found.add(h)
+        return found
 
 
     # -- GameData
@@ -1728,9 +1901,20 @@ class ModPlacer:
         others = [(f if _fills_its_slot(f, slot) else _as_dds(f), wad, slot) for f, wad, slot in others]
 
         # The slots of the files the skins it replaces named and no longer do
-        # (their base mesh, textures and sounds): this package may borrow them
+        # (their base mesh, textures and sounds): this package may borrow them.
+        # Only a mod of one champion's files: that champion is the player's, and
+        # no other player has it. A mod of several champions' files rewrites
+        # those of other players, who play their skins: the game reads those
+        # skins' files during the game (an effect as a spell is cast)
+        # A mod of several champions' files borrows them only from a champion
+        # whose every skin BIN it replaces (a skill guide's skins all stand in
+        # for its base skin): no player can play a skin of the game's then
         freed, self._lent_banks = self._freed_slots(
-            {f.ph: f.data for f in new + [item[0] for item in located]}, follow, champions)
+            {f.ph: f.data for f in new + [item[0] for item in located]}, follow, champions,
+            several=len(champions) > 1) if self.borrow_freed else ([], [])
+        if len(champions) > 1 and not freed:
+            log.info(f"[WADALIGN] {self.label}: it has files of {len(champions)} champions: "
+                     "it borrows no slot of their skins")
         if freed:
             self._pool = self.b.host_pool().with_slots(freed)
             log.info(f"[WADALIGN] {self.label}: {len(freed)} slot(s) its skins no longer use "
@@ -1871,9 +2055,10 @@ class ModPlacer:
         for data, group, moved in sorted(hosting, key=lambda h: _host_order(h[0])):
             self.b.check()
             if moved is not None:
-                host = self._host_file(data, "mod|file", moved[0][0], None)
+                owner = self._owner([wad for _name, (_f, wad, _slot), _refs in moved])
+                host = self._host_file(data, "mod|file", moved[0][0], None, owner)
                 if host is None:
-                    host = self._host_smaller(data, "mod|file", moved[0][0], None)
+                    host = self._host_smaller(data, "mod|file", moved[0][0], None, owner)
                 if host is None:
                     log.warning(f"[WADALIGN] {self.label}: left out {moved[0][0]} and {len(moved) - 1} more "
                                 f"({len(data):,} B): no slot holds them" if len(moved) > 1 else
@@ -1888,9 +2073,10 @@ class ModPlacer:
             if not named:
                 unnamed += len(group)
                 continue
-            host = self._host_file(data, "mod|new", named[0], named[0].rsplit(".", 1)[-1].lower())
+            owner = self._owner([f.wad for f in group])
+            host = self._host_file(data, "mod|new", named[0], named[0].rsplit(".", 1)[-1].lower(), owner)
             if host is None:
-                host = self._host_smaller(data, "mod|new", named[0], named[0].rsplit(".", 1)[-1].lower())
+                host = self._host_smaller(data, "mod|new", named[0], named[0].rsplit(".", 1)[-1].lower(), owner)
             if host is None:
                 log.warning(f"[WADALIGN] {self.label}: left out {named[0]} ({len(data):,} B): no slot holds it")
                 continue
@@ -1905,7 +2091,8 @@ class ModPlacer:
                 unnamed += len(group)
                 continue
             data = self._repointed(group[0].data, redirects)
-            host = self._host_file(data, "mod|new", named[0], named[0].rsplit(".", 1)[-1].lower())
+            host = self._host_file(data, "mod|new", named[0], named[0].rsplit(".", 1)[-1].lower(),
+                                   self._owner([f.wad for f in group]))
             if host is None:
                 log.warning(f"[WADALIGN] {self.label}: left out {named[0]} ({len(data):,} B): no slot holds it")
                 continue

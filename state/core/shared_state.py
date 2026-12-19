@@ -87,6 +87,12 @@ class SharedState:
     stop: bool = False
     players_visible: int = 0
     locks_by_cell: dict[int, int] = field(default_factory=dict)
+    # Champion select: the champions of the other players on your team, and
+    # those the other team shows (none in ARAM); the WAD names of the
+    # champions by ID, kept between games (injection.core.teammates)
+    teammate_champion_ids: set = field(default_factory=set)
+    opponent_champion_ids: set = field(default_factory=set)
+    champion_aliases: dict = field(default_factory=dict)
     all_locked_announced: bool = False
     local_cell_id: Optional[int] = None
     

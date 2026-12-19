@@ -5,6 +5,7 @@ Phase Handler
 Handles phase-specific logic and UI management
 """
 
+import json
 import logging
 from lcu import LCU
 from lcu.core.lockfile import SWIFTPLAY_QUEUE_IDS
@@ -47,6 +48,15 @@ class PhaseHandler:
         self.skin_scraper = skin_scraper
         self.swiftplay_handler = swiftplay_handler
     
+    def _tell_reconnect_mods(self, state: str, mods) -> None:
+        """Tell the reconnect screen (ROSE-SettingsPanel) how the mods for the
+        reconnect go: "preparing", "ready" or "none" (without mods)"""
+        ui = getattr(self.state, "ui_skin_thread", None)
+        broadcaster = getattr(ui, "broadcaster", None)
+        if broadcaster is None:
+            return
+        broadcaster.broadcast_raw(json.dumps({"type": "reconnect-mods", "state": state, "mods": list(mods)}))
+
     def handle_phase_change(self, phase: str, previous_phase: str):
         from threads.handlers.champ_select_reset import note_phase_for_reset
         note_phase_for_reset(self.state, phase)
@@ -61,12 +71,21 @@ class PhaseHandler:
                 # or the client offering to reconnect): restored now, or as a
                 # game still running exits
                 self.injection_manager.restore_game_files()
+                if phase == "Reconnect":
+                    # The match goes on without its game (a crash, Alt+F4): the
+                    # mods are written again for the reconnect, until the user
+                    # disables them
+                    self.injection_manager.reapply_for_reconnect(lambda: self.state.phase == "Reconnect",
+                                                                 status=self._tell_reconnect_mods)
+                else:
+                    self.injection_manager.forget_last_selection()
         if phase == "Matchmaking":
             # A queue starts: a patch left by a game that never happened (a
             # dodge straight back into the queue) goes back now. Nothing is
             # applied before champion select, Swiftplay included
             if self.injection_manager:
                 self.injection_manager.restore_game_files()
+                self.injection_manager.forget_last_selection()
             if self.state.is_swiftplay_mode:
                 log.info("[phase] Matchmaking phase detected in Swiftplay mode - triggering injection")
                 if self.swiftplay_handler:

@@ -8,6 +8,7 @@ Handles Swiftplay mode detection and injection
 import logging
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 from injection.game.game_monitor import make_game_ended_callback
@@ -152,6 +153,11 @@ class SwiftplayHandler:
                         queue = game_data.get("queue", {})
                         game_mode = queue.get("gameMode")
                         map_id = queue.get("mapId")
+
+            if map_id is None:
+                # The session has no map before matchmaking, the lobby has: the
+                # patch built ahead while queueing is for the map the game is on
+                map_id = self._lobby_map_id()
 
             # Store in shared state
             self.state.current_game_mode = game_mode
@@ -366,6 +372,9 @@ class SwiftplayHandler:
         the Find-Match button, so the PUT happens while the lobby is
         still editable.
         """
+        from config import skins_enabled
+        if not skins_enabled():
+            return  # no skin is injected: the client keeps the skins the user picked
         # Saved skins count too: an unowned one needs the base skin in the client
         active_ids = self._get_active_lobby_champion_ids()
         with self.state.swiftplay_lock:
@@ -519,11 +528,15 @@ class SwiftplayHandler:
                 # The lobby endpoint can disappear at ChampSelect. Use the last
                 # observed slots only when a fresh read is unavailable.
                 active_champion_ids = self._get_active_lobby_champion_ids() or self._last_sync_active_ids
-                self._apply_historic_skins(active_champion_ids)
+                from config import skins_enabled
+                skins_on = skins_enabled()
+                if skins_on:
+                    self._apply_historic_skins(active_champion_ids)
+                else:
+                    log.info("[phase] Skins are off (config skins = off): only the mods are injected")
 
                 if not self.state.swiftplay_skin_tracking:
-                    log.warning("[phase] No tracked skins - cannot trigger injection")
-                    return
+                    log.info("[phase] No tracked skins - only the selected map/font/announcer/other mods are injected")
 
                 # Filter tracking dict to only include champions currently in lobby slots
                 if active_champion_ids:
@@ -537,11 +550,13 @@ class SwiftplayHandler:
                 else:
                     log.debug("[phase] Could not determine active lobby champions - injecting all tracked skins")
                     filtered_tracking = dict(self.state.swiftplay_skin_tracking)
-                self._forget_declined_historic_skins(filtered_tracking)
+                if skins_on:
+                    self._forget_declined_historic_skins(filtered_tracking)
+                else:
+                    filtered_tracking = {}
 
                 if not filtered_tracking:
-                    log.warning("[phase] No tracked skins for active champions - cannot trigger injection")
-                    return
+                    log.info("[phase] No tracked skins for active champions")
 
                 total_skins = len(filtered_tracking)
                 log.info(f"[phase] Will inject {total_skins} skin(s) from tracking dictionary")
@@ -559,6 +574,12 @@ class SwiftplayHandler:
                 if not self.injection_manager.injector:
                     log.error("[phase] Injector not initialized")
                     return
+
+                # Swiftplay has no champ select, where the saved mods are
+                # selected: select them here, before the folder is cleaned
+                # (as champ select's injection does)
+                from threads.handlers.injection_trigger import InjectionTrigger
+                InjectionTrigger(self.lcu, self.state, self.injection_manager).auto_select_saved_mods()
 
                 # Clean mods directory
                 self.injection_manager.injector._clean_mods_dir()
@@ -598,6 +619,8 @@ class SwiftplayHandler:
                         import traceback
                         log.debug(f"[phase] Traceback: {traceback.format_exc()}")
 
+                extracted_mods.extend(self._put_selected_mods(self.injection_manager.injector))
+
                 if not extracted_mods:
                     log.warning("[phase] No mods extracted - cannot inject")
                     return
@@ -611,11 +634,77 @@ class SwiftplayHandler:
                 self._user_changed_since_inject.clear()
                 log.info(f"[phase] Extracted {len(extracted_mods)} skin(s) - will inject on GameStart: {', '.join(extracted_mods)}")
 
+                # The game starts about a second after the match is found, with
+                # no champ select to build the patch in: it is built now, while
+                # queueing, and the injection only writes it
+                injector = self.injection_manager.injector
+                mods_dir = Path(injector.mods_dir)
+                packages = [mods_dir / name for name in extracted_mods]
+                try:
+                    injector.backend.prepare(lambda: packages)
+                except Exception as e:  # noqa: BLE001 - only saves time later
+                    log.debug(f"[phase] Could not build the patch ahead: {e}")
+
             except Exception as e:
                 log.warning(f"[phase] Error extracting Swiftplay skins: {e}")
                 import traceback
                 log.debug(f"[phase] Traceback: {traceback.format_exc()}")
     
+    def _lobby_map_id(self) -> Optional[int]:
+        """The lobby's map (gameConfig.mapId), None when it cannot be read."""
+        try:
+            lobby = self.lcu.get("/lol-lobby/v2/lobby")
+            map_id = (lobby or {}).get("gameConfig", {}).get("mapId") if isinstance(lobby, dict) else None
+            return int(map_id) if map_id is not None else None
+        except Exception as e:  # noqa: BLE001 - the map is then learnt at game start
+            log.debug(f"[phase] Could not read the lobby's map: {e}")
+            return None
+
+    def _put_selected_mods(self, injector) -> list:
+        """Put the selected map, font, announcer and other mods in the mods
+        folder, after the skins, and return their folder names. Each is taken
+        from its current source, and one prepared for another game version
+        is left out, as in champ select's injection."""
+        from threads.handlers.injection_trigger import InjectionTrigger
+
+        other_mods = getattr(self.state, "selected_other_mods", None)
+        if not other_mods:
+            other_mod = getattr(self.state, "selected_other_mod", None)
+            other_mods = [other_mod] if other_mod else []
+        picked = [
+            ("Map", getattr(self.state, "selected_map_mod", None)),
+            ("Font", getattr(self.state, "selected_font_mod", None)),
+            ("Announcer", getattr(self.state, "selected_announcer_mod", None)),
+        ] + [("Other", mod) for mod in other_mods]
+
+        mod_storage = InjectionTrigger._lazy_mod_storage()
+        folders = []
+        for kind, mod in picked:
+            if not mod:
+                continue
+            name = mod.get("mod_name") or kind
+            try:
+                source = InjectionTrigger._current_source(mod, mod_storage)
+                if source is None:
+                    continue
+                path = getattr(source, "path", None)
+                try:
+                    stale = path is not None and injector.backend.needs_refresh(path) is True
+                except Exception:  # noqa: BLE001 - applied on a doubt
+                    stale = False
+                if stale:
+                    log.warning(f"[phase] {kind} mod {name} needs a refresh for this game version: not applied")
+                    continue
+                folder = source.put(injector.mods_dir)
+                if folder is None:
+                    log.info(f"[phase] {kind} mod not available (deleted), ignoring: {mod.get('relative_path')}")
+                    continue
+                folders.append(folder)
+                log.info(f"[phase] Including {kind.lower()} mod: {name}")
+            except Exception as e:
+                log.error(f"[phase] Error preparing {kind.lower()} mod {name}: {e}")
+        return folders
+
     def run_swiftplay_injection(self):
         """Run the injection for Swiftplay mode with previously extracted mods"""
         with self._apply_lock:

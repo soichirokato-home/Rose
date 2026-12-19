@@ -22,6 +22,8 @@ from utils.core.utilities import is_default_skin
 from utils.core.issue_reporter import report_issue
 
 from .injector import SkinInjector
+from .own_champion import own_circle_target
+from .teammates import teammates_untouched
 from ..classic import is_classic_game_mode
 from ..config.threshold_manager import ThresholdManager
 
@@ -104,6 +106,9 @@ class InjectionManager:
                     self.injector = SkinInjector(
                         self.mods_dir, self.zips_dir, self.game_dir,
                         map_id_source=lambda: getattr(self.shared_state, "current_map_id", None),
+                        untouched_source=lambda: teammates_untouched(self.shared_state),
+                        own_circle_source=lambda: own_circle_target(
+                            self.shared_state, library=getattr(self.injector, "zips_dir", None)),
                     )
                     # Only mark as initialized if we have a valid game directory
                     if self.injector.game_dir is not None:
@@ -145,7 +150,8 @@ class InjectionManager:
         paths: List[Path] = []
         skin_id = getattr(state, "last_hovered_skin_id", None)
         champion_id = getattr(state, "locked_champ_id", None) or getattr(state, "hovered_champ_id", None)
-        if (skin_id and champion_id and not is_default_skin(skin_id)
+        from config import skins_enabled
+        if (skin_id and champion_id and not is_default_skin(skin_id) and skins_enabled()
                 and skin_id not in (getattr(state, "owned_skin_ids", None) or set())
                 and not is_classic_game_mode(getattr(state, "current_game_mode", None))):
             skin = self.injector._resolve_zip(f"skin_{skin_id}", champion_id=champion_id)
@@ -469,6 +475,30 @@ class InjectionManager:
         except Exception as e:  # noqa: BLE001 - the next lobby restores them then
             log.warning(f"[INJECT] Could not watch the game for its exit: {e}")
 
+    def reapply_for_reconnect(self, still_reconnecting, status=None):
+        """The game was left with its match on (the client offers to reconnect):
+        on a background thread, once its process exits, apply the last selection
+        again so the reconnected game has the mods (until the user disables them).
+        *status* is told how it goes, for the reconnect screen"""
+        if not self._initialized:
+            return
+        # The reconnect screen's button starts a bisection with them (start_bisection)
+        self._reconnect_callbacks = (still_reconnecting, status)
+
+        def run():
+            try:
+                self.injector.reapply_for_reconnect(still_reconnecting, status=status)
+            except Exception as e:  # noqa: BLE001 - the reconnect goes without the mods then
+                log.warning(f"[INJECT] Could not apply the mods again for the reconnect: {e}")
+
+        threading.Thread(target=run, daemon=True, name="ReconnectReapply").start()
+
+    def forget_last_selection(self):
+        """The match is over, or a new queue starts: no reconnect applies the
+        last selection again"""
+        if self._initialized:
+            self.injector.forget_last_selection()
+
     def restore_game_files(self):
         """Take any applied skin back out of the game's files, on a background
         thread (for ChampSelect cleanup: a new queue, back to the lobby)"""
@@ -499,11 +529,30 @@ class InjectionManager:
         cleanup = threading.Thread(target=cleanup_thread, daemon=True, name="CleanupThread")
         cleanup.start()
 
+    def start_bisection(self):
+        """The reconnect screen's button: on a background thread, find over this
+        match's reconnects which champion's files of the mods crash the game"""
+        callbacks = getattr(self, "_reconnect_callbacks", None)
+        if not self._initialized or callbacks is None:
+            log.info("[INJECT] No reconnect under way: nothing to find")
+            return
+        still_reconnecting, status = callbacks
+
+        def run():
+            try:
+                self.injector.start_bisection(still_reconnecting, status=status)
+            except Exception as e:  # noqa: BLE001 - the reconnect goes on without it
+                log.warning(f"[INJECT] Could not start finding the crashing champion: {e}")
+
+        threading.Thread(target=run, daemon=True, name="ReconnectBisect").start()
+
     def stop_injection_by_user(self):
         """Stop the injection so the game can start without mods"""
         if not self._initialized:
             return
         try:
+            # No later reconnect of this match applies the mods again
+            self.injector.forget_last_selection()
             self.injector.stop_injection()
             log.info("[INJECT] Injection stopped by the user")
         except Exception as e:

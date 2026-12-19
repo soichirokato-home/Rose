@@ -6,9 +6,11 @@
  */
 (function initSettingsPanel() {
   const LOG_PREFIX = "[Rose-SettingsPanel]";
-  const DISCORD_INVITE_URL = "https://discord.com/invite/roseskins";
-  const KOFI_URL = "https://ko-fi.com/roseapp";
-  const GITHUB_URL = "https://github.com/Alban1911/Rose";
+  const SETTINGS_LINKS = [
+    ["Discord", "https://discord.com/invite/roseskins"],
+    ["Ko-Fi", "https://ko-fi.com/roseapp"],
+    ["GitHub", "https://github.com/Alban1911/Rose"],
+  ];
 
   const PANEL_ID = "rose-settings-panel";
   const FLYOUT_ID = "rose-settings-flyout";
@@ -66,7 +68,7 @@
   // leaves the client time to confirm the base skin Rose forces before the
   // game starts.
   const THRESHOLD_MIN_S = 0.35;
-  const THRESHOLD_MAX_S = 2.0;
+  const THRESHOLD_MAX_S = 4.0;
   const THRESHOLD_DEFAULT_S = 0.5;
 
   let settingsPanel = null;
@@ -2147,6 +2149,50 @@
       labelStopInjectionButton(button);
     });
     container.appendChild(button);
+
+    // Find, over this match's reconnects, which champion's mod files crash the game as it loads
+    const bisect = document.createElement("lol-uikit-flat-button");
+    bisect.className = "rose-bisect";
+    bisect.setAttribute("margin-right", "10px");
+    _bisectButtons.add(bisect);
+    resetBisectButton(bisect);
+    bisect.addEventListener("click", () => {
+      if (!bridge || bisect.hasAttribute("disabled")) return;
+      bridge.send({ type: "bisect-reconnect" });
+      bisect.setAttribute("disabled", "true");
+      labelBisectButton(bisect);
+    });
+    container.appendChild(bisect);
+
+    const status = document.createElement("span");
+    status.className = "rose-reconnect-status";
+    status.style.cssText = "margin-right: 10px; align-self: center; color: #a09b8c; font-size: 12px;";
+    _reconnectStatusLabels.add(status);
+    labelReconnectStatus(status);
+    container.appendChild(status);
+  }
+
+  // How the mods for the reconnect go (Rose's "reconnect-mods"): preparing, ready, none
+  let _reconnectMods = null;
+  const _reconnectStatusLabels = new Set();
+  function labelReconnectStatus(label) {
+    const state = _reconnectMods?.state;
+    const mods = _reconnectMods?.mods || [];
+    label.title = mods.join("\n");
+    if (state === "preparing") {
+      label.textContent = t("Preparing the mods…");
+    } else if (state === "ready") {
+      label.textContent = t("Mods ready ({count}): you can reconnect", { count: mods.length });
+    } else if (state === "none") {
+      label.textContent = t("The game reconnects without mods");
+    } else {
+      label.textContent = "";
+    }
+  }
+
+  function handleReconnectMods(payload) {
+    _reconnectMods = { state: payload?.state, mods: Array.isArray(payload?.mods) ? payload.mods : [] };
+    _reconnectStatusLabels.forEach(labelReconnectStatus);
   }
 
   function labelStopInjectionButton(button) {
@@ -2159,9 +2205,26 @@
     labelStopInjectionButton(button);
   }
 
+  const _bisectButtons = new Set();
+  function labelBisectButton(button) {
+    button.title = t(
+      "Each reconnect gets the mods for half of the champions still suspected, until one is left (Rose's log tells it)",
+    );
+    button.textContent = button.hasAttribute("disabled")
+      ? t("Finding the crashing champion")
+      : t("Find the crashing champion");
+  }
+
+  function resetBisectButton(button) {
+    button.removeAttribute("disabled");
+    labelBisectButton(button);
+  }
+
   // Menus on screen follow a language change
   window.addEventListener("rose-i18n-changed", () => {
     _stopInjectionButtons.forEach(labelStopInjectionButton);
+    _bisectButtons.forEach(labelBisectButton);
+    _reconnectStatusLabels.forEach(labelReconnectStatus);
     const navItem = document.querySelector("lol-uikit-navigation-item.menu_item_Golden.Rose");
     if (settingsPanel && document.getElementById(PANEL_ID) && navItem) {
       createSettingsFlyout(navItem);
@@ -2175,9 +2238,17 @@
 
   // The client reuses the reconnect screen, so re-enable the button for each new game
   function handleReconnectPhaseChange(payload) {
+    // A running game's status is not the next reconnect's (Rose tells that one anew)
+    if (["InProgress", "GameStart"].includes(payload?.phase)) {
+      _reconnectMods = null;
+      _reconnectStatusLabels.forEach(labelReconnectStatus);
+    }
     // Keep it disabled only while the same game is running or reconnecting
     if (["InProgress", "Reconnect", "GameStart"].includes(payload?.phase)) return;
     _stopInjectionButtons.forEach(resetStopInjectionButton);
+    _bisectButtons.forEach(resetBisectButton);
+    _reconnectMods = null;
+    _reconnectStatusLabels.forEach(labelReconnectStatus);
   }
 
   function startReconnectObserver() {
@@ -2379,6 +2450,8 @@
     return path.trim().length > 0;
   }
 
+  let closeOpenLanguageMenu = null;
+
   // Language of Rose's menus: a code badge in the corner of Settings, applied as soon as it is picked
   function createLanguagePicker() {
     const i18n = window.RoseI18n;
@@ -2395,25 +2468,29 @@
     badge.title = `${t("Language:")} ${setting === "auto" ? t("Auto (client language)") : languages[setting] || setting}`;
     picker.appendChild(badge);
 
-    const menu = document.createElement("div");
-    menu.className = "rose-language-menu";
-    [["auto", t("Auto (client language)")], ...Object.entries(languages)].forEach(([value, name]) => {
-      const item = document.createElement("div");
-      item.className = "rose-language-item";
-      if (value === setting) item.classList.add("selected");
-      const code = document.createElement("span");
-      code.className = "rose-language-code";
-      code.textContent = value === "auto" ? "AUTO" : languageBadge(value);
-      const label = document.createElement("span");
-      label.textContent = name;
-      item.append(code, label);
-      item.addEventListener("click", (e) => {
-        e.stopPropagation();
-        close();
-        if (value !== setting && bridge) bridge.send({ type: "language-save", language: value });
+    let menu = null;
+    function buildMenu() {
+      const list = document.createElement("div");
+      list.className = "rose-language-menu";
+      [["auto", t("Auto (client language)")], ...Object.entries(languages)].forEach(([value, name]) => {
+        const item = document.createElement("div");
+        item.className = "rose-language-item";
+        if (value === setting) item.classList.add("selected");
+        const code = document.createElement("span");
+        code.className = "rose-language-code";
+        code.textContent = value === "auto" ? "AUTO" : languageBadge(value);
+        const label = document.createElement("span");
+        label.textContent = name;
+        item.append(code, label);
+        item.addEventListener("click", (e) => {
+          e.stopPropagation();
+          close();
+          if (value !== setting && bridge) bridge.send({ type: "language-save", language: value });
+        });
+        list.appendChild(item);
       });
-      menu.appendChild(item);
-    });
+      return list;
+    }
 
     const onOutside = (e) => {
       if (!picker.contains(e.target) && !menu.contains(e.target)) close();
@@ -2424,6 +2501,9 @@
     // The list opens in <body>, above the whole panel: League's dropdowns
     // further down the panel would cover it otherwise
     function open() {
+      closeLanguageMenu();
+      if (!menu) menu = buildMenu();
+      closeOpenLanguageMenu = close;
       const rect = badge.getBoundingClientRect();
       menu.style.top = `${Math.round(rect.bottom + 6)}px`;
       menu.style.right = `${Math.round(window.innerWidth - rect.right)}px`;
@@ -2441,6 +2521,7 @@
       document.removeEventListener("mousedown", onOutside, true);
       document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", close);
+      if (closeOpenLanguageMenu === close) closeOpenLanguageMenu = null;
     }
     badge.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -2452,7 +2533,7 @@
 
   // The language list lives in <body>: it goes with the panel it was opened from
   function closeLanguageMenu() {
-    document.querySelectorAll(".rose-language-menu").forEach((menu) => menu.remove());
+    if (closeOpenLanguageMenu) closeOpenLanguageMenu();
   }
 
   // The (i) icon whose tooltip is shown. One listener pair for every panel
@@ -2842,44 +2923,26 @@
     checkboxRow.style.display = "flex";
     checkboxRow.style.gap = "12px";
 
-    const autostartSection = document.createElement("div");
-    autostartSection.style.flex = "1";
-    autostartSection.style.minWidth = "0";
-
-    const autostartWrapper = document.createElement("div");
-    autostartWrapper.className = "settings-checkbox-wrapper";
-
-    const autostartCheckbox = document.createElement("input");
-    autostartCheckbox.type = "checkbox";
-    autostartCheckbox.className = "settings-checkbox";
-    autostartCheckbox.id = "autostart-checkbox";
-    autostartWrapper.appendChild(autostartCheckbox);
-
-    const autostartText = document.createElement("span");
-    autostartText.textContent = t("Start with Windows");
-    autostartWrapper.appendChild(autostartText);
-    autostartSection.appendChild(autostartWrapper);
-    checkboxRow.appendChild(autostartSection);
-
-    const customWheelSection = document.createElement("div");
-    customWheelSection.style.flex = "1";
-    customWheelSection.style.minWidth = "0";
-
-    const hideEmptyCategoriesWrapper = document.createElement("div");
-    hideEmptyCategoriesWrapper.className = "settings-checkbox-wrapper";
-
-    const hideEmptyCategoriesCheckbox = document.createElement("input");
-    hideEmptyCategoriesCheckbox.type = "checkbox";
-    hideEmptyCategoriesCheckbox.className = "settings-checkbox";
-    hideEmptyCategoriesCheckbox.id = "hide-empty-categories-checkbox";
-    hideEmptyCategoriesWrapper.appendChild(hideEmptyCategoriesCheckbox);
-
-    const hideEmptyCategoriesText = document.createElement("span");
-    hideEmptyCategoriesText.textContent = t("Hide empty categories");
-    hideEmptyCategoriesWrapper.title = t("Hide empty categories in the custom mods wheel");
-    hideEmptyCategoriesWrapper.appendChild(hideEmptyCategoriesText);
-    customWheelSection.appendChild(hideEmptyCategoriesWrapper);
-    checkboxRow.appendChild(customWheelSection);
+    function appendSettingsCheckbox(id, label, title) {
+      const section = document.createElement("div");
+      section.style.flex = "1";
+      section.style.minWidth = "0";
+      const wrapper = document.createElement("div");
+      wrapper.className = "settings-checkbox-wrapper";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "settings-checkbox";
+      checkbox.id = id;
+      const text = document.createElement("span");
+      text.textContent = label;
+      if (title !== undefined) wrapper.title = title;
+      wrapper.append(checkbox, text);
+      section.appendChild(wrapper);
+      checkboxRow.appendChild(section);
+    }
+    appendSettingsCheckbox("autostart-checkbox", t("Start with Windows"));
+    appendSettingsCheckbox("hide-empty-categories-checkbox", t("Hide empty categories"),
+      t("Hide empty categories in the custom mods wheel"));
     form.appendChild(checkboxRow);
 
     // Game path section
@@ -3390,88 +3453,39 @@
     });
     manageActiveObserver.observe(manageDropdown, { attributes: true, attributeFilter: ['class'] });
 
-    // Open logs folder button
-    const logsButton = document.createElement("lol-uikit-flat-button-secondary");
-    logsButton.id = "logs-folder-button";
-    logsButton.textContent = t("Open Logs Folder");
-    logsButton.style.marginTop = "8px";
-    logsButton.style.width = "100%";
-    logsButton.addEventListener("click", () => {
-      openLogsFolder();
-    });
-    form.appendChild(logsButton);
-
-    // Troubleshooting button (opens a small dialog with compact errors)
-    const troubleshootButton = document.createElement("lol-uikit-flat-button-secondary");
-    troubleshootButton.id = "troubleshoot-button";
-    troubleshootButton.textContent = t("Troubleshooting");
-    troubleshootButton.style.marginTop = "8px";
-    troubleshootButton.style.width = "100%";
-    troubleshootButton.addEventListener("click", () => {
-      openDiagnosticsDialog();
-    });
-    form.appendChild(troubleshootButton);
-
-
-    // Patch notes: what changed in this version, from its GitHub release
-    const notesButton = document.createElement("lol-uikit-flat-button-secondary");
-    notesButton.id = "patch-notes-button";
-    notesButton.textContent = t("Patch notes");
-    notesButton.style.marginTop = "8px";
-    notesButton.style.width = "100%";
-    notesButton.addEventListener("click", () => {
-      openReleaseNotes();
-    });
-    form.appendChild(notesButton);
-
-    // Open Pengu Loader UI button
-    const penguUIButton = document.createElement("lol-uikit-flat-button-secondary");
-    penguUIButton.id = "pengu-ui-button";
-    penguUIButton.textContent = t("Open Pengu Loader UI");
-    penguUIButton.style.marginTop = "8px";
-    penguUIButton.style.width = "100%";
-    penguUIButton.addEventListener("click", () => {
-      openPenguLoaderUI();
-    });
-    form.appendChild(penguUIButton);
-
-    // Save button (moved to last position)
-    const saveButton = document.createElement("lol-uikit-flat-button-secondary");
-    saveButton.id = "save-button";
-    saveButton.textContent = t("Save");
-    saveButton.style.marginTop = "8px";
-    // At least its usual size, wider when the text is longer (other languages)
-    saveButton.style.minWidth = "21%";
-    saveButton.style.maxWidth = "100%";
-    saveButton.addEventListener("click", () => {
-      saveSettings();
-    });
-    form.appendChild(saveButton);
+    function appendActionButton(id, label, onClick, compact = false) {
+      const button = document.createElement("lol-uikit-flat-button-secondary");
+      button.id = id;
+      button.textContent = label;
+      button.style.marginTop = "8px";
+      if (compact) {
+        // Keep the save button compact, but let long translations fit.
+        button.style.minWidth = "21%";
+        button.style.maxWidth = "100%";
+      } else {
+        button.style.width = "100%";
+      }
+      button.addEventListener("click", () => { onClick(); });
+      form.appendChild(button);
+    }
+    appendActionButton("logs-folder-button", t("Open Logs Folder"), openLogsFolder);
+    appendActionButton("troubleshoot-button", t("Troubleshooting"), openDiagnosticsDialog);
+    appendActionButton("patch-notes-button", t("Patch notes"), openReleaseNotes);
+    appendActionButton("pengu-ui-button", t("Open Pengu Loader UI"), openPenguLoaderUI);
+    appendActionButton("save-button", t("Save"), saveSettings, true);
 
     // Links section
     const linksSection = document.createElement("div");
     linksSection.className = "settings-links";
 
-    const discordLink = document.createElement("a");
-    discordLink.className = "settings-link";
-    discordLink.href = DISCORD_INVITE_URL;
-    discordLink.target = "_blank";
-    discordLink.textContent = "Discord";
-    linksSection.appendChild(discordLink);
-
-    const kofiLink = document.createElement("a");
-    kofiLink.className = "settings-link";
-    kofiLink.href = KOFI_URL;
-    kofiLink.target = "_blank";
-    kofiLink.textContent = "Ko-Fi";
-    linksSection.appendChild(kofiLink);
-
-    const githubLink = document.createElement("a");
-    githubLink.className = "settings-link";
-    githubLink.href = GITHUB_URL;
-    githubLink.target = "_blank";
-    githubLink.textContent = "GitHub";
-    linksSection.appendChild(githubLink);
+    for (const [label, href] of SETTINGS_LINKS) {
+      const link = document.createElement("a");
+      link.className = "settings-link";
+      link.href = href;
+      link.target = "_blank";
+      link.textContent = label;
+      linksSection.appendChild(link);
+    }
 
     form.appendChild(linksSection);
 
@@ -4783,11 +4797,16 @@
     // (a first line that only repeats the title above is left out)
     const lines = body.split("\n").filter((line, index) => index > 0 || !/^\s*#*\s*Rose\s+v?[\d.]+\s*$/i.test(line));
     const isBullet = (line) => /^\s*[-*\u2022]\s+/.test(line || "");
+    // Only nonempty title candidates look ahead, so each gap is scanned at most once.
+    const nextIsBullet = (index) => {
+      while (index < lines.length && !lines[index].trim()) index++;
+      return isBullet(lines[index]);
+    };
     lines.forEach((line, index) => {
       const row = document.createElement("div");
       const heading = /^\s*#{1,6}\s+(.*)$/.exec(line);
-      const next = lines.slice(index + 1).find((later) => later.trim());
-      if (!line.trim()) {
+      const trimmed = line.trim();
+      if (!trimmed) {
         if (!text.firstChild) return;  // no gap above the first line
         row.className = "rose-notes-gap";
       } else if (heading) {
@@ -4797,7 +4816,7 @@
         row.className = "rose-notes-bullet";
         row.style.marginLeft = `${Math.min(3, Math.floor(/^\s*/.exec(line)[0].length / 2)) * 12}px`;
         row.textContent = plainNotesText(line.replace(/^\s*[-*\u2022]\s+/, ""));
-      } else if (isBullet(next) && line.trim().length <= 60 && !/[.!?]$/.test(line.trim())) {
+      } else if (trimmed.length <= 60 && !/[.!?]$/.test(trimmed) && nextIsBullet(index + 1)) {
         // A short line above a list is its title ("Highlights", "Fixes")
         row.className = "rose-notes-heading";
         row.textContent = plainNotesText(line.replace(/:$/, ""));
@@ -6545,6 +6564,7 @@
       bridge.subscribe("diagnostics-cleared-category", () => requestDiagnostics());
       bridge.subscribe("diagnostics-cleared", () => requestDiagnostics());
       bridge.subscribe("phase-change", handleReconnectPhaseChange);
+      bridge.subscribe("reconnect-mods", handleReconnectMods);
       bridge.subscribe("diagnostics-tracker-cleared", () => requestDiagnostics());
       bridge.subscribe("diagnostics-applied-recommended", () => requestDiagnostics());
       bridge.subscribe("path-validation-result", handlePathValidationResult);

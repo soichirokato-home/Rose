@@ -13,14 +13,15 @@ from threads.handlers.injection_trigger import InjectionTrigger
 
 
 class InjectionThresholdRangeTests(unittest.TestCase):
-    """The injection threshold stays between 0.35 and 2 seconds: writing the
+    """The injection threshold stays between 0.35 and 4 seconds: writing the
     skin takes ~0.1 s, and the client must confirm the forced base skin"""
 
     def test_values_are_kept_within_the_range(self):
         self.assertEqual(config.clamp_injection_threshold(0.1), 0.35)
         self.assertEqual(config.clamp_injection_threshold(0.42), 0.42)
         self.assertEqual(config.clamp_injection_threshold("1.5"), 1.5)
-        self.assertEqual(config.clamp_injection_threshold(3), 2.0)
+        self.assertEqual(config.clamp_injection_threshold(3), 3.0)
+        self.assertEqual(config.clamp_injection_threshold(5), 4.0)
 
     def test_an_unreadable_value_is_the_default(self):
         for value in (None, "soon", float("nan")):

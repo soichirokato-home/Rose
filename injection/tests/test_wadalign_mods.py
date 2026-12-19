@@ -562,6 +562,107 @@ class CustomSkinTests(ModCase):
         # A DDS never goes in an uncompressed slot: its bytes would be followed by others
         self.assertNotIn(self.big[4:100], raw)
 
+    def several(self, ekko_extra=None, map_extra=None):
+        """A mod of Ekko's and Annie's skin0; the game's Ekko WAD with *ekko_extra*
+        files too, and its Map11 WAD with *map_extra*. Whether Ekko's game mesh
+        slot was written (lent to the mod's mesh)."""
+        from injection.wadalign.wad import wad_toc_file
+
+        if ekko_extra:
+            make_wad(self.final / EKKO, {
+                path_hash(SKIN0): make_frame(skin_prop([EKKO_BIN], [GAME_MESH, GAME_TEX], 41), 3),
+                path_hash(EKKO_BIN): make_frame(prop(size=300), 3),
+                path_hash(GAME_MESH): ("raw", noise(40000, 51)),
+                path_hash(GAME_TEX): make_frame(self.tex, 3),
+                **ekko_extra,
+            })
+        if map_extra:
+            make_wad(self.final / "Maps" / "Shipping" / "Map11.wad.client", {
+                path_hash(MAP_BIN): make_frame(noise(1500, 9), 3), **map_extra})
+        annie_skin0 = "data/characters/annie/skins/skin0.bin"
+        annie_bin = "DATA/Characters/Annie/Annie.bin"
+        make_wad(self.final / "Champions" / "Annie.wad.client", {
+            path_hash(annie_skin0): make_frame(skin_prop([annie_bin], [], 45), 3),
+            path_hash(annie_bin): make_frame(prop(size=300), 3),
+        })
+        mod = mod_package(self.root / "both.fantome", {
+            "Ekko.wad.client": {
+                SKIN0: skin_prop([EKKO_BIN], [MOD_MESH], 40),
+                MOD_MESH: self.mesh,
+            },
+            "Annie.wad.client": {annie_skin0: skin_prop([annie_bin], [], 46)},
+        })
+        b = PatchBuilder(self.final, 11)
+        b.add(mod)
+        p = b.patch()
+        off = wad_toc_file(self.final / EKKO)[1][path_hash(GAME_MESH)]["off"]
+        return any(off in [s.off for s in w.slots] for w in p.wads if Path(w.game).name == "Ekko.wad.client")
+
+    def test_a_mod_of_several_champions_borrows_no_slot_of_a_skin_of_the_game_s_it_leaves(self):
+        """Ekko's skin1 is another player's: the game reads its files"""
+        skin1 = "data/characters/ekko/skins/skin1.bin"
+        self.assertFalse(self.several({path_hash(skin1): make_frame(skin_prop([EKKO_BIN], [], 42), 3)}))
+
+    def test_a_mod_replacing_every_skin_of_a_champion_borrows_what_they_no_longer_name(self):
+        """A skill guide's skins all stand in for its base: no player plays the game's"""
+        self.assertTrue(self.several())
+
+    def test_a_slot_the_map_s_bin_names_is_never_lent(self):
+        """Mayhem's map names some skins' meshes: it reads them in every game"""
+        named = "data/maps/shipping/map11/augments.bin"
+        self.assertFalse(self.several(map_extra={
+            path_hash(named): make_frame(skin_prop([], [GAME_MESH], 43), 3)}))
+
+    def test_a_slot_a_bin_no_skin_reaches_names_is_never_lent(self):
+        """Such a BIN may be read another way (a summoned unit's, a mode's)"""
+        other = "data/characters/ekko/ekkoclone.bin"
+        self.assertFalse(self.several({path_hash(other): make_frame(skin_prop([], [GAME_MESH], 44), 3)}))
+
+
+class HostPoolTests(unittest.TestCase):
+    def test_a_slot_league_s_own_games_read_is_never_lent(self):
+        """TFT's rarity gems are the loading screen's player card icons"""
+        gem = "assets/ux/tft/outofgame/raritygems/tft_standardgem_bot.tex"
+        shop = "assets/ux/tft/rotationalshop/banner.tex"
+        toc = {path_hash(p): {"type": 3, "dup": 0, "off": i * 100, "usz": 5000, "csz": 900}
+               for i, p in enumerate((gem, shop))}
+        with tempfile.TemporaryDirectory() as d:
+            hosts = Path(d) / "host_slots.json"
+            hosts.write_text(json.dumps({"slots": [gem, shop]}))
+            with patch.object(mods_module, "HOST_SLOTS_FILE", hosts):
+                pool = mods_module.HostPool(toc, set())
+        self.assertEqual([r[0] for r in pool.slots], [shop])
+
+    def test_a_champion_s_file_takes_a_slot_of_its_own_wad_before_global_s(self):
+        """Its WAD is loaded only with it, and no BIN the game reads names a slot it lends"""
+        shop = "assets/ux/tft/rotationalshop/banner.tex"
+        toc = {path_hash(shop): {"type": 3, "dup": 0, "off": 0, "usz": 5000, "csz": 900}}
+        mesh = "ASSETS/Characters/Ekko/Skins/Skin1/Ekko_Skin1.skn"
+        own = (mesh, path_hash(mesh), {"type": 3, "dup": 0, "off": 100, "usz": 8000, "csz": 2000},
+               str(Path("FINAL") / "Champions" / "Ekko.wad.client"))
+        with tempfile.TemporaryDirectory() as d:
+            hosts = Path(d) / "host_slots.json"
+            hosts.write_text(json.dumps({"slots": [shop]}))
+            with patch.object(mods_module, "HOST_SLOTS_FILE", hosts):
+                pool = mods_module.HostPool(toc, set()).with_slots([own])
+        free = lambda _wad, _ph: True  # noqa: E731
+        ekko = [r[0] for r in pool.candidates(1000, 100, free, ext="tex", owner="ekko")]
+        self.assertEqual(ekko, [mesh, shop])  # its own first, though the texture slot is smaller
+        self.assertEqual([r[0] for r in pool.candidates(1000, 100, free, ext="tex")], [shop])
+
+    def test_little_legends_loot_art_is_never_lent(self):
+        """Modes showing other players' Little Legends may read their art in game"""
+        pet = "assets/loot/companions/pet_choncc/loadouts_choncc_base_tier1.tex"
+        bomb = "assets/loadouts/tftdamageskins/bomb_icon.tex"
+        toc = {path_hash(p): {"type": 3, "dup": 0, "off": i * 100, "usz": 5000, "csz": 900}
+               for i, p in enumerate((pet, bomb))}
+        with tempfile.TemporaryDirectory() as d:
+            hosts = Path(d) / "host_slots.json"
+            hosts.write_text(json.dumps({"slots": [pet, bomb]}))
+            with patch.object(mods_module, "HOST_SLOTS_FILE", hosts):
+                pool = mods_module.HostPool(toc, set())
+        self.assertEqual([r[0] for r in pool.slots], [bomb])
+
 
 GAME_VOICE = "ASSETS/Sounds/Wwise2016/VO/en_US/Characters/Ekko/Skins/Base/Ekko_Base_VO_audio.wpk"
 

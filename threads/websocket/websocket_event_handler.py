@@ -272,6 +272,30 @@ class WebSocketEventHandler:
             log_status(log, "Champion hovered", f"{nm} (ID: {cid})", "👆")
             self.state.hovered_champ_id = cid
     
+    def _note_teammates(self, sess: dict) -> None:
+        """The champions of the other players on your team and those the other
+        team shows, with their WAD names: the injection leaves your teammates'
+        WADs untouched when [General] mods_on_teammates is off."""
+        from injection.core.teammates import teammates_from_session
+
+        mine, theirs = teammates_from_session(sess, self.state.local_cell_id)
+        self.state.teammate_champion_ids = mine
+        self.state.opponent_champion_ids = theirs
+        aliases = self.state.champion_aliases
+        own = {self.state.locked_champ_id} if self.state.locked_champ_id else set()
+        if (mine | theirs | own) - set(aliases) and not aliases:  # read once; one it lacks stays written
+            try:
+                summary = self.lcu.get("/lol-game-data/assets/v1/champion-summary.json", timeout=2.0)
+            except Exception as e:  # noqa: BLE001 - their WADs are written then
+                log.debug(f"[WS] Could not read the champions' names: {e}")
+                return
+            for c in summary or []:
+                try:
+                    if int(c.get("id", 0)) > 0 and c.get("alias"):
+                        aliases[int(c["id"])] = str(c["alias"])
+                except (AttributeError, TypeError, ValueError):
+                    continue
+
     def _handle_session_event(self, payload: dict):
         """Handle champion select session event"""
         sess = payload.get("data") or {}
@@ -312,6 +336,8 @@ class WebSocketEventHandler:
             self.state.players_visible = count_visible
             log_status(log, "Players", count_visible, "")
         
+        self._note_teammates(sess)
+
         # Lock counter: diff cellId → championId
         if self.champion_lock_handler:
             self.champion_lock_handler.handle_session_locks(sess)

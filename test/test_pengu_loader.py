@@ -353,7 +353,8 @@ class PenguLoaderIntegrationTests(unittest.TestCase):
         self.assertNotIn('should not be included', '\n'.join(logs.output))
 
     def test_loader_writes_roses_config_ini(self):
-        self.assertEqual(os.environ['ROSE_CONFIG_PATH'], str(config.get_config_file_path()))
+        # The loader's own reference: the tests point config's at a file of their own
+        self.assertEqual(os.environ['ROSE_CONFIG_PATH'], str(pengu_loader.get_config_file_path()))
 
     @patch.object(pengu_loader, '_is_available', return_value=True)
     @patch.object(pengu_loader, 'get_status', return_value=pengu_loader.PenguStatus.ACTIVE)

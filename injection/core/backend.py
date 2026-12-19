@@ -32,8 +32,8 @@ import time
 import zipfile
 from ctypes import wintypes
 from pathlib import Path
-from dataclasses import dataclass
-from typing import Callable, Dict, FrozenSet, List, Optional, Set, Tuple
+from dataclasses import dataclass, replace
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 from config import GAME_EXECUTABLE_NAMES
 from utils.core.issue_reporter import report_issue
@@ -235,8 +235,31 @@ def add_all(builder: PatchBuilder, packages: List[Path]) -> List[int]:
     # The map's BIN as the group leaves it keeps its slots: the skin placed
     # next would take every slot big enough for it
     builder.reserve_map_bin()
-    placed += [i for i in range(len(packages)) if i not in shared and builder.add(packages[i])]
+    placed += [i for i in range(len(packages)) if i not in shared and _add(builder, packages[i], builder.add)]
     return sorted(placed)
+
+
+def _add(builder: PatchBuilder, package: Path, add: Callable[[Path], bool]) -> bool:
+    """*add* (builder.add or add_kept) of *package*. The first skin of a
+    champion (a Rose skin, your circle's package: own_circle.skin_champion),
+    placed after the mods of several champions (own_circle.skins_last), takes
+    that champion's WADs from the packages before it
+    (PatchBuilder.release_champion); they get them back when it is not
+    placed. A later skin of the same champion goes by the usual rules."""
+    from ..wadalign.own_circle import skin_champion
+
+    champion = skin_champion(Path(package), builder.final_dir)
+    released = builder.__dict__.setdefault("released_champions", set())
+    if champion is None or champion.lower() in released:
+        return add(package)
+    saved = ({k: (p, list(c)) for k, (p, c) in builder.chunks_by_wad.items()}, set(builder.used_slots))
+    builder.release_champion(champion)
+    released.add(champion.lower())
+    if add(package):
+        return True
+    builder.chunks_by_wad, builder.used_slots = saved
+    released.discard(champion.lower())
+    return False
 
 
 def add_kept(builder: PatchBuilder, packages: List[Path], only_champions: bool = False) -> Tuple[List[int], int]:
@@ -248,7 +271,7 @@ def add_kept(builder: PatchBuilder, packages: List[Path], only_champions: bool =
     from ..wadalign.plans import package_key
 
     champions = [i for i, package in enumerate(packages) if builder.is_champion_package(package)]
-    placed = [i for i in champions if builder.add_kept(packages[i])]
+    placed = [i for i in champions if _add(builder, packages[i], builder.add_kept)]
     if (champions and not placed) or only_champions:
         return placed, len(placed)
     held = len(placed)
@@ -305,6 +328,9 @@ def _game_pids(leftovers: FrozenSet[ProcessId] = frozenset()) -> Optional[List[i
 
 # Python's thread switch interval while an injection runs (apply_mods)
 THRESHOLD_SWITCH_INTERVAL_S = 0.0005
+# A game left for the reconnect offer: how long its exit is waited for, and how often
+RECONNECT_EXIT_WAIT_S = 60.0
+RECONNECT_POLL_S = 0.5
 
 # How old an answer of the process list can be during one injection: asked
 # before each WAD is written, it takes about as long as writing one
@@ -463,9 +489,18 @@ class WadAlignBackend:
     """Applies prepared skins by patching the game's WADs in place."""
 
     def __init__(self, game_dir: Optional[Path] = None,
-                 map_id_source: Optional[Callable[[], Optional[int]]] = None):
+                 map_id_source: Optional[Callable[[], Optional[int]]] = None,
+                 untouched_source: Optional[Callable[[], Iterable[str]]] = None,
+                 own_circle_source: Optional[Callable[[], Optional[Tuple[str, str, Optional[int]]]]] = None):
         self.game_dir = Path(game_dir) if game_dir else None
         self.map_id_source = map_id_source or (lambda: None)
+        # The champions (WAD names, Ahri for Champions/Ahri.wad.client) whose
+        # WADs a patch leaves as the game has them: the other players' on
+        # your team, who then show the skins they chose (leave_untouched)
+        self.untouched_source = untouched_source or (lambda: ())
+        # (the circle kit, your champion's WAD name, your skin ID), or None:
+        # your attack range circle on the skin you play (with_own_circle)
+        self.own_circle_source = own_circle_source or (lambda: None)
         self.store = PatchStore(state_dir())
         self.last_injection_timing: Optional[dict] = None
         self._closing = False
@@ -476,6 +511,18 @@ class WadAlignBackend:
         # never exited), not that game
         self._games_seen: Set[ProcessId] = set()
         self._leftovers_told: FrozenSet[ProcessId] = frozenset()
+        # The last selection applied (its folder and mods), written again when
+        # the client offers to reconnect to that game, and how many times it
+        # offered (reapply_for_reconnect)
+        self._last_applied: Optional[Tuple[Path, List[str]]] = None
+        self._reconnects = 0
+        self._reapplying = False
+        # Finding which champion's files of the mods crash the game (start_bisection)
+        self._bisection = None
+        # The packages the last patch wrote, every one (a reconnect's camera or
+        # map mods with the champions' test): what a bisection's record gives
+        # the game it was written for
+        self._last_written: List[str] = []
         # Building ahead: one worker, woken for the latest selection only
         self._prepared: Optional[_Prepared] = None
         # Other patches built ahead in this champion select, newest last: an
@@ -569,6 +616,7 @@ class WadAlignBackend:
         packages = _packages(mods_dir, mod_names)
         if not packages:
             return False
+        packages = self.with_own_circle(packages)
 
         leftovers = self.leftover_games()
         game = _GameCheck(leftovers)
@@ -653,6 +701,7 @@ class WadAlignBackend:
                 log.warning("[BACKEND] The game started (or the injection was stopped) during the build: "
                             "nothing applied")
                 return False
+            patch = self.leave_untouched(patch)
             try:
                 try:
                     self.store.apply(patch, lock_timeout=5.0, cancelled=cancelled)
@@ -664,6 +713,7 @@ class WadAlignBackend:
                     patch = self._build(packages)
                     if patch is None:
                         return False
+                    patch = self.leave_untouched(patch)
                     self.store.apply(patch, lock_timeout=5.0, cancelled=cancelled)
             except WadLocked as e:
                 log.error(f"[BACKEND] {e}: nothing applied")
@@ -690,10 +740,72 @@ class WadAlignBackend:
             "apply_duration": t_end - t_apply,
             "total_duration": t_end - t0,
         }
+        # The game before this one is recorded (its log is whole now), and this one kept for later
+        self._record_pending_game()
+        from .bisect import remember_game
+        remember_game(self._pending_game(), patch.skins)
+        self._last_written = list(patch.skins)
+        if not self._reapplying:
+            # A new game: its reconnects apply this selection, but the champions' mods
+            self._last_applied = (mods_dir, list(mod_names))
+            self._reconnects = 0
+            self._bisection = None
         built = "built ahead" if patch.prepared else f"build {t_apply - t_build:.2f}s"
         log.info(f"[BACKEND] Applied {', '.join(patch.skins)}: {patch.size:,} B in {len(patch.wads)} WAD(s) "
                  f"({built}, write {(t_end - t_apply) * 1000:.0f} ms, {(t_end - t0) * 1000:.0f} ms in all)")
         return True
+
+    def with_own_circle(self, packages: List[Path]) -> List[Path]:
+        """*packages* with your champion's attack range circle on the skin you
+        play (own_circle.with_own_circle), when own_circle_source names your
+        champion, your skin and the kit; else as they are."""
+        if not packages or self.final_dir is None:
+            return packages
+        from ..wadalign.own_circle import skins_last
+
+        packages = skins_last(packages, self.final_dir)
+        try:
+            target = self.own_circle_source()
+        except Exception as e:  # noqa: BLE001 - the packages go as they are
+            log.debug(f"[BACKEND] Could not read your champion for the circle: {e}")
+            return packages
+        if not target:
+            return packages
+        from ..wadalign.own_circle import with_own_circle
+
+        kit, champion, skin_id = target
+        return with_own_circle(packages, Path(kit), champion, skin_id, self.final_dir,
+                               state_dir() / "own-circle")
+
+    def leave_untouched(self, patch: Patch) -> Patch:
+        """*patch* without the WADs of the champions untouched_source names.
+
+        Nothing else needs them: a champion's WAD lends its slots only to that
+        champion's files (mods._slot_reachable), and a host slot of Global or
+        a map that holds one of its files is read only through its own BINs.
+        Its WADs left whole, the game reads that champion's files as they
+        are; the rest of the patch is unchanged."""
+        try:
+            names = {str(n).lower() for n in self.untouched_source() or () if n}
+        except Exception as e:  # noqa: BLE001 - the whole patch is written then
+            log.debug(f"[BACKEND] Could not read the champions to leave untouched: {e}")
+            return patch
+        if not names or self.final_dir is None:
+            return patch
+        champions = os.path.normcase(os.path.abspath(self.final_dir / "Champions")) + os.sep
+        kept, left = [], set()
+        for wad in patch.wads:
+            path = os.path.normcase(os.path.abspath(wad.game))
+            name = os.path.basename(path).split(".", 1)[0]
+            if path.startswith(champions) and name in names:
+                left.add(name)
+            else:
+                kept.append(wad)
+        if not left:
+            return patch
+        log.info(f"[BACKEND] Left the WADs of your teammates' champions as the game has them: "
+                 f"{', '.join(sorted(left))}")
+        return replace(patch, wads=kept)
 
     def _build_from_kept(self, packages: List[Path]) -> Tuple[Optional[Patch], List[str]]:
         """The patch the kept placements give for *packages* without placing
@@ -746,6 +858,11 @@ class WadAlignBackend:
 
         Only the latest call is built: a newer selection replaces one that waits.
         """
+        selected = packages
+
+        def packages() -> List[Path]:
+            return self.with_own_circle(list(selected()))
+
         with self._prepare_wake:
             self._prepare_wanted = packages
             # A build under way for another selection stops now: it would hold
@@ -1064,8 +1181,14 @@ class WadAlignBackend:
         return result
 
     def _keep_ready_part(self, prepared: _Prepared) -> None:
-        """Keep a patch built ahead as a part of a later selection (five at most)."""
-        self._ready_parts = [p for p in self._ready_parts if p.key != prepared.key][-4:] + [prepared]
+        """Keep a patch built ahead as a part of a later selection (five at most).
+        The oldest goes first, the floors last: the skins chosen one after
+        another each leave their selection's patch, and the floor serves them all."""
+        parts = [p for p in self._ready_parts if p.key != prepared.key] + [prepared]
+        while len(parts) > 5:
+            old = next((p for p in parts[:-1] if p.key[-1] != "floor"), parts[0])
+            parts.remove(old)
+        self._ready_parts = parts
 
     def _prepare_floor(self, packages: List[Path], key: Tuple, selection: PatchBuilder) -> None:
         """Under the files lock, before a selection that takes seconds is
@@ -1076,6 +1199,8 @@ class WadAlignBackend:
         is not kept (a build of seconds), or for a patch that is ready already."""
         champions = [p for p in packages if selection.is_champion_package(p)]
         if not champions or len(champions) == len(packages):
+            return
+        if self._floor_ready(packages, key):
             return
 
         def ready(part_key: Tuple) -> bool:
@@ -1100,6 +1225,22 @@ class WadAlignBackend:
                 patch = beside.patch()
                 self.store.keep_originals(patch)
                 self._keep_ready_part(_Prepared(floor_key, patch, placed, held))
+
+    def _floor_ready(self, packages: List[Path], key: Tuple) -> bool:
+        """Whether a patch built ahead already holds every selected package
+        but the skins (own_circle.skin_champion) and nothing deselected: the
+        one built when another skin was selected. Choosing among skins then
+        builds no floor again (each takes a second: the skill guides' patch)."""
+        from ..wadalign.own_circle import skin_champion
+
+        ids = set(key[1])
+        wanted = {key[1][i] for i, p in enumerate(packages) if skin_champion(Path(p), self.final_dir) is None}
+        # The patch of the selection before (the mods before any skin) is one too
+        for part in self._ready_parts + ([self._prepared] if self._prepared is not None else []):
+            held = {part.key[1][i] for i in part.placed}
+            if part.key[0] == key[0] and wanted <= held <= ids:
+                return True
+        return False
 
     def _best_ready_part(self, packages: List[Path]) -> Tuple[Optional[_Prepared], List[Tuple], Dict]:
         """The best patch built ahead that holds only packages of *packages*
@@ -1194,6 +1335,262 @@ class WadAlignBackend:
                                                 args=(self.store, pids, self.final_dir, leftovers),
                                                 daemon=True, name="WadAlignRestoreAfterGame")
             self._exit_watch.start()
+
+    # -- reconnect
+
+    def reapply_for_reconnect(self, still_reconnecting: Callable[[], bool],
+                              wait_s: float = RECONNECT_EXIT_WAIT_S,
+                              status: Optional[Callable[[str, List[str]], None]] = None) -> bool:
+        """reapply_for_reconnect_now, telling *status* how it goes, for the
+        reconnect screen: "preparing" (the mods it writes), then "ready" (the
+        mods written) or "none" (the game reconnects without mods). Nothing
+        is told when no mod was applied in this match."""
+        def tell(state: str, names: List[str]) -> None:
+            if status is None:
+                return
+            try:
+                status(state, names)
+            except Exception as e:  # noqa: BLE001 - the screen only shows it
+                log.debug(f"[BACKEND] Could not tell the reconnect screen ({state}): {e}")
+
+        if self._last_applied is None:
+            return False
+        written: List[str] = []
+        ok = False
+        try:
+            ok = self.reapply_for_reconnect_now(still_reconnecting, wait_s,
+                                                lambda names: tell("preparing", names), written)
+        finally:
+            tell("ready" if ok else "none", written if ok else [])
+        return ok
+
+    def reapply_for_reconnect_now(self, still_reconnecting: Callable[[], bool],
+                                  wait_s: float = RECONNECT_EXIT_WAIT_S,
+                                  preparing: Optional[Callable[[List[str]], None]] = None,
+                                  written: Optional[List[str]] = None) -> bool:
+        """The game was left with its match still on (a crash, Alt+F4: the
+        client offers to reconnect). Its patch went back when it exited; write
+        the last selection again, so the reconnected game loads the mods.
+
+        Every reconnect of the match, until the user disables the mods (the
+        button on the reconnect screen forgets the selection). A game that
+        crashed may crash on the mods again: every reconnect leaves out each
+        package with files for a champion's WAD (skins, mods of champions'
+        files), which a game loads by its roster, and keeps the others (map,
+        interface, camera). Those read their kept placements back in
+        milliseconds, where the whole selection takes seconds to build: the
+        client may start the game again within a second. It waits for every
+        game process to exit first (a crashing game still holds its files)
+        and gives up when the client leaves the reconnect offer.
+        True when the patch is written."""
+        selection = self._last_applied
+        if selection is None:
+            return False
+        mods_dir, mod_names = selection
+        self._reconnects += 1
+        kept = [name for name in mod_names if not self._has_champion_files(Path(mods_dir) / name)]
+        left_out = [name for name in mod_names if name not in kept]
+        if left_out:
+            log.info(f"[BACKEND] The game left its match (reconnect {self._reconnects}): the reconnect "
+                     f"leaves out the mods of champions' files ({', '.join(left_out)})")
+        mod_names = kept
+        bisecting = (self._bisection is not None and bool(left_out)
+                     and (not self._bisection.done or self._bisection.final is not None))
+        if not mod_names and not bisecting:
+            log.info("[BACKEND] No mod is left to apply again for the reconnect")
+            return False
+        if preparing is not None:
+            preparing([Path(name).name for name in mod_names])
+
+        def cancelled() -> bool:
+            return self._closing or not still_reconnecting() or self._last_applied is not selection
+
+        deadline = time.monotonic() + wait_s
+        while _game_may_run():
+            if cancelled() or time.monotonic() >= deadline:
+                log.info("[BACKEND] The game did not exit while the client offered to reconnect: "
+                         "the mods are not applied again")
+                return False
+            time.sleep(RECONNECT_POLL_S)
+        # The crashed game's patch goes back first (its exit watch, or now)
+        watch = self._exit_watch
+        if watch is not None and watch.is_alive():
+            watch.join(max(0.0, deadline - time.monotonic()))
+        self.restore()
+        if self.store.applied():
+            log.info("[BACKEND] The crashed game's patch could not be taken out: "
+                     "the mods are not applied again")
+            return False
+        if cancelled():
+            return False
+        if bisecting:
+            # The bisection records the game that left (_bisection_step, start_bisection)
+            self._forget_pending_game()
+            # Placed on the game's own files: after the crashed game's patch went back
+            mod_names = mod_names + self._bisection_step(left_out)
+            if not mod_names or cancelled():
+                return False
+        self._reapplying = True
+        try:
+            ok = self.apply_mods(mods_dir, mod_names, stop_callback=cancelled)
+        finally:
+            self._reapplying = False
+        if ok and self._last_applied is not selection:
+            self.restore()  # disabled by the user while it was written
+            return False
+        if ok:
+            names = [Path(name).name for name in mod_names]
+            log.info(f"[BACKEND] Applied the mods again for the reconnect ({', '.join(names)})")
+            if written is not None:
+                written.extend(names)
+        return ok
+
+    # -- finding the champion whose files crash the game (bisect.py)
+
+    def start_bisection(self, still_reconnecting: Callable[[], bool],
+                        status: Optional[Callable[[str, List[str]], None]] = None) -> bool:
+        """The user asked, on the reconnect screen, to find which champion's
+        files of the mods crash the game as it loads: the champions of the game
+        that crashed are suspected, and this reconnect writes the mods for half
+        of them (reapply_for_reconnect, again at every reconnect of the match)."""
+        from .bisect import Bisection, champion_of, last_game, record
+
+        selection = self._last_applied
+        if selection is None or self.final_dir is None:
+            log.info("[BISECT] No mod was applied in this match: nothing to find")
+            return False
+        mods_dir, mod_names = selection
+        game = last_game(self.final_dir)
+        if game is None or not game.champions:
+            log.info("[BISECT] The game's log does not tell its champions: nothing to find")
+            return False
+        covered = {champion_of(wad) for name in mod_names
+                   for wad in self._champion_wads(Path(mods_dir) / name)}
+        suspects = [c for c in game.champions if c.lower() in covered]
+        if not game.crashed_loading:
+            log.warning("[BISECT] The last game did not crash while loading: what a reconnect "
+                        "tells may not point at a champion")
+        log.info(f"[BISECT] Started: the suspects are the game's champions the mods change "
+                 f"({', '.join(suspects)})")
+        record(self._bisection_history(), game, suspects, self._last_written or mod_names, note="start")
+        self._forget_pending_game()  # the start's record is that game's
+        self._bisection = Bisection(suspects)
+        self._reconnects = 0
+        return self.reapply_for_reconnect(still_reconnecting, status=status)
+
+    def _bisection_step(self, champion_packages: List[str]) -> List[str]:
+        """The packages of champions' files this reconnect writes when a
+        bisection is under way: those packages kept to the champions it tests
+        now, written apart (absolute paths); [] else."""
+        from .bisect import filtered_package, last_game, record
+
+        bisection = self._bisection
+        if bisection is None or not champion_packages or self.final_dir is None:
+            return []
+        game = last_game(self.final_dir)
+        crashed = bool(game and game.crashed_loading)
+        if bisection.done:
+            if bisection.final is not None:
+                # The game given all but the champion found: its result is kept,
+                # and the reconnects after it go without the champions' mods
+                log.info(f"[BISECT] The game given every champion but the one found "
+                         f"({', '.join(bisection.final)}) "
+                         f"{'crashed while loading' if crashed else 'loaded'}")
+                record(self._bisection_history(), game, bisection.final,
+                       self._last_written or champion_packages, note="all but the found")
+                bisection.final = None
+            return []
+        if bisection.testing is not None:
+            log.info(f"[BISECT] The game given {', '.join(bisection.testing) or 'no champion'} "
+                     f"{'crashed while loading' if crashed else 'loaded'}")
+            record(self._bisection_history(), game, bisection.testing,
+                   self._last_written or champion_packages)
+        testing = bisection.step(crashed)
+        if bisection.done:
+            found = bisection.suspects[0] if bisection.suspects else None
+            log.info(f"[BISECT] Done after {bisection.steps - 1} test(s): "
+                     + (f"the files of {found} crash the game" if found else
+                        "no single champion's files crash it (a pair of them, or nothing of the mods)")
+                     + f". Tests: {bisection.history}")
+            testing = bisection.all_but_found()
+            if not testing:
+                return []
+            bisection.final = list(testing)
+            log.info(f"[BISECT] This reconnect writes the mods for every champion but "
+                     f"{found or 'none'} ({', '.join(testing)})")
+        else:
+            log.info(f"[BISECT] Test {bisection.steps}: the mods for {', '.join(testing)} "
+                     f"(suspects: {', '.join(bisection.suspects)})")
+        mods_dir = self._last_applied[0] if self._last_applied else Path(".")
+        out = []
+        for name in champion_packages:
+            package = Path(mods_dir) / name
+            try:
+                test = filtered_package(package, state_dir() / "bisect", testing,
+                                        set(self._champion_wads(package)))
+                # Placed now and kept: the reconnect writes what kept placements
+                # give, and builds nothing (the game would not wait for it)
+                with _FILES_LOCK:
+                    kept = place_and_keep(self.final_dir, test, self.map_id_source())
+                for line in kept.left_out:
+                    log.info(f"[BISECT] {line}")
+                out.append(str(test))
+            except Exception as e:  # noqa: BLE001 - this reconnect goes without the test
+                log.warning(f"[BISECT] Could not prepare {package.name} for the test: {e}")
+        return out
+
+    @staticmethod
+    def _bisection_history() -> Path:
+        """Where every game the mods were written for is kept, over matches (JSON lines)."""
+        return state_dir() / "bisect" / "history.jsonl"
+
+    @staticmethod
+    def _pending_game() -> Path:
+        """The mods written for the last game, until that game is recorded."""
+        return state_dir() / "bisect" / "pending.json"
+
+    def _record_pending_game(self) -> None:
+        from .bisect import record_pending
+
+        if self.final_dir is None:
+            return
+        try:
+            record_pending(self._pending_game(), self._bisection_history(), self.final_dir)
+        except Exception as e:  # noqa: BLE001 - a record never stops the mods
+            log.warning(f"[BACKEND] Could not record the last game: {e}")
+
+    def _forget_pending_game(self) -> None:
+        try:
+            self._pending_game().unlink()
+        except OSError:
+            pass
+
+    def _champion_wads(self, package: Path) -> List[str]:
+        """The champion WADs *package* has files for (lowercase names)."""
+        from ..wadalign.mods import package_wads
+
+        if self.final_dir is None:
+            return []
+        champions = self.final_dir / "Champions"
+        return [name.lower() for name in package_wads(package) if (champions / name).is_file()]
+
+    def _has_champion_files(self, package: Path) -> bool:
+        """Whether *package* has files for a champion's WAD (Champions/Ashe.wad.client,
+        Ashe.ja_JP.wad.client)."""
+        from ..wadalign.mods import package_wads
+
+        if self.final_dir is None:
+            return True
+        champions = self.final_dir / "Champions"
+        return any((champions / name).is_file() for name in package_wads(package))
+
+    def forget_last_selection(self) -> None:
+        """The match is over, a new queue starts, or the user disabled the mods:
+        no later reconnect applies this selection again"""
+        self._last_applied = None
+        self._reconnects = 0
+        self._bisection = None
+        self._last_written = []
 
     def leftover_games(self) -> FrozenSet[ProcessId]:
         """The game processes of earlier games (those Rose applied a patch to)

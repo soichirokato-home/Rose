@@ -44,6 +44,8 @@ def perform_champ_select_reset(state, lcu) -> bool:
     state.locked_champ_timestamp = 0.0
     state.own_champion_locked = False
     state.reset_last_locked = True
+    state.teammate_champion_ids = set()
+    state.opponent_champion_ids = set()
     state.random_skin_name = None
     state.random_skin_id = None
     state.random_mode_active = False

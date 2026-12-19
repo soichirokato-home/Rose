@@ -32,6 +32,46 @@ class GameLeftRestoreTests(unittest.TestCase):
                 self.handler.handle_phase_change(phase, "InProgress")
                 self.manager.restore_game_files.assert_called_once()
 
+    def test_a_reconnect_applies_the_last_selection_again(self):
+        self.handler.handle_phase_change("Reconnect", "InProgress")
+        self.manager.reapply_for_reconnect.assert_called_once()
+        self.manager.forget_last_selection.assert_not_called()
+        (still_reconnecting,) = self.manager.reapply_for_reconnect.call_args.args
+        self.handler.state.phase = "Reconnect"
+        self.assertTrue(still_reconnecting())
+        self.handler.state.phase = "InProgress"
+        self.assertFalse(still_reconnecting())
+
+    def test_the_reconnect_screen_is_told_how_the_mods_go(self):
+        import json
+
+        sent = []
+        self.handler.state.ui_skin_thread = MagicMock()
+        self.handler.state.ui_skin_thread.broadcaster.broadcast_raw.side_effect = sent.append
+        self.handler.handle_phase_change("Reconnect", "InProgress")
+        status = self.manager.reapply_for_reconnect.call_args.kwargs["status"]
+        status("ready", ["camera.fantome"])
+        self.assertEqual([json.loads(m) for m in sent],
+                         [{"type": "reconnect-mods", "state": "ready", "mods": ["camera.fantome"]}])
+
+    def test_disabling_the_mods_forgets_the_selection(self):
+        from injection.core.manager import InjectionManager
+
+        manager = InjectionManager.__new__(InjectionManager)
+        manager._initialized = True
+        manager.injector = MagicMock()
+        manager.stop_injection_by_user()
+        manager.injector.forget_last_selection.assert_called_once()
+        manager.injector.stop_injection.assert_called_once()
+
+    def test_a_finished_match_forgets_the_selection(self):
+        for phase in ("WaitingForStats", "PreEndOfGame", "EndOfGame", "Matchmaking"):
+            with self.subTest(phase):
+                self.manager.reset_mock()
+                self.handler.handle_phase_change(phase, "InProgress")
+                self.manager.forget_last_selection.assert_called_once()
+                self.manager.reapply_for_reconnect.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

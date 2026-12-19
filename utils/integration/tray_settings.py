@@ -17,7 +17,7 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     Image = None  # type: ignore
 
-from config import get_config_float, get_config_option, set_config_option
+from config import INJECTION_THRESHOLD_MAX_S, get_config_float, get_config_option, set_config_option
 from utils.system.admin_utils import (
     is_admin,
     is_registered_for_autostart,
@@ -93,7 +93,7 @@ class InjectionSettingsWindow(Win32Window):
             height=380,
             style=WS_CAPTION | WS_SYSMENU,
         )
-        self.initial_threshold = max(0.0, min(2.0, float(initial_threshold)))
+        self.initial_threshold = max(0.0, min(INJECTION_THRESHOLD_MAX_S, float(initial_threshold)))
         self.current_threshold = self.initial_threshold
         self.trackbar_hwnd: Optional[int] = None
         self.value_label_hwnd: Optional[int] = None
@@ -136,7 +136,7 @@ class InjectionSettingsWindow(Win32Window):
             pos_int = int(pos)
         except (TypeError, ValueError):
             return
-        self.current_threshold = max(0.0, min(2.0, pos_int / 100.0))
+        self.current_threshold = max(0.0, min(INJECTION_THRESHOLD_MAX_S, pos_int / 100.0))
         if self.value_label_hwnd:
             user32.SetWindowTextW(self.value_label_hwnd, f"{self.current_threshold:.2f} s")
 
@@ -270,7 +270,7 @@ class InjectionSettingsWindow(Win32Window):
         self.trackbar_hwnd = trackbar
 
         min_pos = 30
-        max_pos = 200
+        max_pos = int(round(INJECTION_THRESHOLD_MAX_S * 100))
         initial_pos = max(min_pos, min(max_pos, int(round(self.initial_threshold * 100))))
 
         self.send_message(trackbar, TBM_SETRANGE, 1, MAKELPARAM(min_pos, max_pos))

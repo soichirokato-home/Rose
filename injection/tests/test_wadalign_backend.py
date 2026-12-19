@@ -2,6 +2,7 @@
 
 The game's files and processes are stand-ins: nothing here touches League.
 """
+import json
 import tempfile
 import threading
 import unittest
@@ -442,6 +443,36 @@ class PrepareTests(BackendCase):
         self.assertIs(written, made[1].patch.return_value)
         self.assertEqual(written.skins, ["1001"])
 
+    def test_another_skin_builds_no_floor_again(self):
+        """The mods without the skin are ready from the skin chosen before: a
+        second skin builds only its own selection (each floor is a second)"""
+        self.second_mod()
+        with zipfile.ZipFile(self.mods / "1004", "w") as z:
+            z.writestr("WAD/Annie.wad.client", b"RW4")
+        before = [self.mods / "1001", self.mods / "1002"]
+        old = backend_module._packages_key(before, 11)
+        self.backend._ready_parts = [backend_module._Prepared((old[0], old[1], "floor"), placed().patch.return_value, [1], 0)]
+        now = [self.mods / "1004", self.mods / "1002"]
+        selection = MagicMock()
+        selection.is_champion_package.side_effect = lambda p: Path(p).name in ("1001", "1004")
+        with patch("injection.wadalign.own_circle.skin_champion", lambda p, *_: "Annie" if p.name in ("1001", "1004") else None), \
+                patch.object(backend_module, "PatchBuilder") as builder:
+            self.backend._prepare_floor(now, backend_module._packages_key(now, 11), selection)
+            builder.assert_not_called()
+            # The patch built for the mods before any skin was chosen serves as well
+            mods_only = backend_module._packages_key([self.mods / "1002"], 11)
+            self.backend._ready_parts = []
+            self.backend._prepared = backend_module._Prepared(mods_only, placed().patch.return_value, [0], 0)
+            self.backend._prepare_floor(now, backend_module._packages_key(now, 11), selection)
+            builder.assert_not_called()
+            self.backend._prepared = None
+            # Without that part, the floor is built
+            self.backend._ready_parts = []
+            builder.return_value.patch.return_value = placed().patch.return_value
+            with patch.object(backend_module, "add_kept", return_value=([1], 0)):
+                self.backend._prepare_floor(now, backend_module._packages_key(now, 11), selection)
+            self.assertTrue(builder.called)
+
     def test_a_ready_part_with_the_skin_goes_before_a_bigger_one_without(self):
         self.second_mod()
         with zipfile.ZipFile(self.mods / "1003", "w") as z:
@@ -748,6 +779,223 @@ class WatchGameTests(BackendCase):
         self.backend.watch_game()
         release.set()
         self.assertEqual(len(self.watched()), 1)
+
+
+class ReconnectTests(BackendCase):
+    """The client offers to reconnect (the game crashed, or was closed): the
+    last selection is written again once the game exited, without the
+    champions' mods, until the user disables the mods."""
+
+    def setUp(self):
+        super().setUp()
+        poll = patch.object(backend_module, "RECONNECT_POLL_S", 0.0)
+        poll.start()
+        self.addCleanup(poll.stop)
+        champions = self.root / "Game" / "DATA" / "FINAL" / "Champions"
+        champions.mkdir(parents=True)
+        (champions / "Annie.wad.client").write_bytes(b"RW")
+        with zipfile.ZipFile(self.mods / "camera.fantome", "w") as z:
+            z.writestr("WAD/Global.wad.client/data/camera.bin", b"x")
+
+    def applied_once(self, names=("1001", "camera.fantome")):
+        self.game_running([])
+        self.builder(placed())
+        spy = patch.object(backend_module, "_packages", wraps=backend_module._packages)
+        self.build = spy.start()
+        self.addCleanup(spy.stop)
+        self.assertTrue(self.backend.apply_mods(self.mods, list(names)))
+        self.backend.store.apply.reset_mock()
+        self.build.reset_mock()
+
+    def built(self):
+        """The mods the last apply wrote."""
+        return list(self.build.call_args.args[1])
+
+    def test_the_last_selection_is_written_again(self):
+        self.applied_once()
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))
+        self.backend.store.apply.assert_called_once()
+
+    def test_every_reconnect_without_the_champions_mods_until_the_user_disables_the_mods(self):
+        self.applied_once()
+        for _ in range(3):
+            self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))
+            self.assertEqual(self.built(), ["camera.fantome"])
+        self.backend.forget_last_selection()  # the reconnect screen's button
+        self.build.reset_mock()
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True))
+        self.build.assert_not_called()
+
+    def test_nothing_when_only_champions_mods_were_chosen(self):
+        self.applied_once(("1001",))
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True))
+        self.backend.store.apply.assert_not_called()
+
+    def test_a_new_champion_select_applies_the_whole_selection(self):
+        self.applied_once()
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))
+        self.assertTrue(self.backend.apply_mods(self.mods, ["1001", "camera.fantome"]))
+        self.assertEqual(self.built(), ["1001", "camera.fantome"])
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))
+        self.assertEqual(self.built(), ["camera.fantome"])
+
+    def test_disabled_by_the_user_while_waiting_for_the_game(self):
+        self.applied_once()
+
+        def pids(*_):
+            self.backend.forget_last_selection()  # the button, while the game exits
+            return []
+
+        self.game_running(pids)
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True))
+        self.backend.store.apply.assert_not_called()
+
+    def test_nothing_without_a_selection(self):
+        self.game_running([])
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True))
+        self.backend.store.apply.assert_not_called()
+
+    def test_a_finished_match_is_forgotten(self):
+        self.applied_once()
+        self.backend.forget_last_selection()
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True))
+        self.backend.store.apply.assert_not_called()
+
+    def test_the_crashed_game_is_waited_for(self):
+        self.applied_once()
+        pids = iter([[4242], [4242], []])
+        self.game_running(lambda *_: next(pids, []))
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))
+        self.backend.store.apply.assert_called_once()
+
+    def test_a_game_that_does_not_exit_is_given_up(self):
+        self.applied_once()
+        self.game_running([4242])
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True, wait_s=0.0))
+        self.backend.store.apply.assert_not_called()
+
+    def test_given_up_when_the_client_leaves_the_reconnect_offer(self):
+        self.applied_once()
+        self.game_running([4242])
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: False))
+        self.backend.store.apply.assert_not_called()
+
+    def test_the_reconnect_screen_is_told_preparing_then_ready(self):
+        self.applied_once()
+        told = []
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True, status=lambda *a: told.append(a)))
+        self.assertEqual(told, [("preparing", ["camera.fantome"]), ("ready", ["camera.fantome"])])
+
+    def test_the_reconnect_screen_is_told_none_when_nothing_is_written(self):
+        self.applied_once(("1001",))
+        told = []
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True, status=lambda *a: told.append(a)))
+        self.assertEqual(told, [("none", [])])
+
+    def test_the_reconnect_screen_is_told_none_when_it_gives_up(self):
+        self.applied_once()
+        self.game_running([4242])
+        told = []
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True, wait_s=0.0,
+                                                            status=lambda *a: told.append(a)))
+        self.assertEqual(told, [("preparing", ["camera.fantome"]), ("none", [])])
+
+    def test_the_reconnect_screen_is_told_nothing_without_mods_in_the_match(self):
+        self.game_running([])
+        told = []
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True, status=lambda *a: told.append(a)))
+        self.assertEqual(told, [])
+
+    def test_a_broken_screen_does_not_stop_the_reconnect(self):
+        self.applied_once()
+
+        def broken(*_):
+            raise RuntimeError("no plugin")
+
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True, status=broken))
+        self.backend.store.apply.assert_called_once()
+
+    def test_a_bisection_gives_each_reconnect_half_of_the_suspects(self):
+        from injection.tests.test_bisect import write_log
+
+        champions = self.root / "Game" / "DATA" / "FINAL" / "Champions"
+        for c in ("Brand", "Karma", "Zed"):
+            (champions / f"{c}.wad.client").write_bytes(b"RW")
+        with zipfile.ZipFile(self.mods / "guides.fantome", "w") as z:
+            for c in ("Annie", "Brand", "Karma", "Zed"):
+                z.writestr(f"WAD/{c}.wad.client/x.bin", b"x")
+        self.applied_once(("guides.fantome", "camera.fantome"))
+        write_log(self.root, "1", ["Annie", "Brand", "Karma", "Lux"], crashed=True)  # Lux: no file of the mods
+        placing = patch.object(backend_module, "place_and_keep",
+                               return_value=backend_module.KeptPlacement(True, True, [], 0.0))
+        placed_alone = placing.start()
+        self.addCleanup(placing.stop)
+
+        self.assertTrue(self.backend.start_bisection(lambda: True))
+        first = self.built()
+        # Placed and kept first: the reconnect writes what kept placements give
+        self.assertEqual(Path(placed_alone.call_args.args[1]), Path(first[1]))
+        self.assertEqual(first[0], "camera.fantome")
+        self.assertTrue(first[1].endswith("guides-bisect-Annie.fantome"))
+        with zipfile.ZipFile(first[1]) as z:
+            self.assertEqual(z.namelist(), ["WAD/Annie.wad.client/x.bin"])
+
+        write_log(self.root, "2", ["Annie", "Brand", "Karma", "Lux"], crashed=False, loaded=True)
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))  # Annie loaded: Brand or Karma
+        self.assertTrue(self.built()[1].endswith("guides-bisect-Brand.fantome"))
+
+        write_log(self.root, "3", ["Annie", "Brand", "Karma", "Lux"], crashed=True)
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))  # Brand crashed it: done
+        self.assertEqual(self.backend._bisection.suspects, ["Brand"])
+        last = self.built()  # the game to play: every champion's mods but Brand's
+        self.assertEqual(last[0], "camera.fantome")
+        with zipfile.ZipFile(last[1]) as z:
+            self.assertEqual(sorted(z.namelist()), ["WAD/Annie.wad.client/x.bin", "WAD/Karma.wad.client/x.bin"])
+
+        write_log(self.root, "4", ["Annie", "Brand", "Karma", "Lux"], crashed=False, loaded=True)
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))  # after it: no champion's mods
+        self.assertEqual(self.built(), ["camera.fantome"])
+
+        # Every game of it is kept, for reading many matches together
+        history = [json.loads(line) for line in
+                   (self.root / "state" / "bisect" / "history.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(g.get("note"), g["tested"], g["crashed_loading"]) for g in history], [
+            ("start", ["Annie", "Brand", "Karma"], True),
+            (None, ["Annie"], False),
+            (None, ["Brand"], True),
+            ("all but the found", ["Annie", "Karma"], False)])
+        self.assertEqual(history[0]["roster"][0], {"champion": "Annie", "skin": 0})
+        # Each game's mods as written for it: the camera beside the champions' test
+        self.assertEqual(sorted(history[0]["mods"]), ["camera.fantome", "guides.fantome"])
+        self.assertEqual(history[1]["mods"], ["camera.fantome", "guides-bisect-Annie.fantome"])
+        self.assertEqual(history[3]["mods"], ["camera.fantome", "guides-bisect-Annie-Karma.fantome"])
+        self.assertNotIn("Someone", json.dumps(history))  # no player's name
+
+        self.backend.forget_last_selection()
+        self.assertIsNone(self.backend._bisection)
+
+    def test_every_game_the_mods_were_written_for_is_recorded_once_the_next_is_written(self):
+        from datetime import datetime, timedelta
+
+        from injection.tests.test_bisect import write_log
+
+        self.applied_once()
+        started = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%dT%H-%M-%S")
+        write_log(self.root, started, ["Annie", "Lux"], crashed=True, loaded=True, skins={"Lux": 18})
+        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))
+        history = self.root / "state" / "bisect" / "history.jsonl"
+        (game,) = [json.loads(line) for line in history.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual((game["note"], game["game_log"], game["crashed_loading"], game["crashed"]),
+                         ("game", started, False, True))  # it loaded, and crashed later
+        self.assertEqual(game["roster"], [{"champion": "Annie", "skin": 0}, {"champion": "Lux", "skin": 18}])
+        self.assertTrue((self.root / "state" / "bisect" / "pending.json").exists())  # the reconnect's game
+
+    def test_not_while_the_crashed_games_patch_stays(self):
+        self.applied_once()
+        self.backend.store.applied.return_value = True
+        self.backend.store.restore.return_value = False
+        self.assertFalse(self.backend.reapply_for_reconnect(lambda: True))
+        self.backend.store.apply.assert_not_called()
 
 
 class NeedsRefreshTests(BackendCase):

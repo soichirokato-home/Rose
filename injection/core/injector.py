@@ -11,7 +11,7 @@ the game's WADs on disk.
 import time
 import shutil
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Iterable, List, Optional
 
 from utils.core.logging import get_logger
 from utils.core.paths import get_classic_skins_dir, get_skins_dir, get_injection_dir
@@ -32,7 +32,9 @@ class SkinInjector:
     """Prepares a skin and applies it through the injection backend."""
 
     def __init__(self, mods_dir: Path = None, zips_dir: Path = None, game_dir: Optional[Path] = None,
-                 map_id_source: Optional[Callable[[], Optional[int]]] = None):
+                 map_id_source: Optional[Callable[[], Optional[int]]] = None,
+                 untouched_source: Optional[Callable[[], Iterable[str]]] = None,
+                 own_circle_source: Optional[Callable[[], Optional[tuple]]] = None):
         # Use user data directory for mods and skins to avoid permission issues
         self.mods_dir = mods_dir or get_injection_dir() / "mods"
         self.zips_dir = zips_dir or get_skins_dir()
@@ -61,7 +63,7 @@ class SkinInjector:
         self.mod_manager = ModManager(self.mods_dir)
 
         # The backend that applies prepared mods to the game
-        self.backend = WadAlignBackend(self.game_dir, map_id_source)
+        self.backend = WadAlignBackend(self.game_dir, map_id_source, untouched_source, own_circle_source)
 
         # Store last injection timing data
         self.last_injection_timing = None
@@ -293,6 +295,19 @@ class SkinInjector:
     def watch_game_exit(self):
         """The game started: its files are restored as soon as its process exits"""
         self.backend.watch_game()
+
+    def reapply_for_reconnect(self, still_reconnecting, status=None) -> bool:
+        """The client offers to reconnect: apply the last selection again,
+        telling *status* how it goes (the reconnect screen)"""
+        return self.backend.reapply_for_reconnect(still_reconnecting, status=status)
+
+    def start_bisection(self, still_reconnecting, status=None) -> bool:
+        """The user asked to find which champion's files crash the game"""
+        return self.backend.start_bisection(still_reconnecting, status=status)
+
+    def forget_last_selection(self):
+        """The match is over, or a new queue starts: no reconnect applies it again"""
+        self.backend.forget_last_selection()
 
     def shutdown(self):
         """Release the backend (for application shutdown)"""
