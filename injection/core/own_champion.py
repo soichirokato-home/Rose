@@ -46,12 +46,17 @@ def own_circle_target(state, kit=None, library: Optional[Path] = None
         from config import own_aa_circle_kit
         kit = own_aa_circle_kit()
     if kit is None:
+        from config import get_config_option
+        if (get_config_option("General", "own_aa_circle", "") or "").strip():
+            _skip("the kit named by [General] own_aa_circle is not a file")
         return None
     if getattr(state, "is_swiftplay_mode", False):
         _skip("Swiftplay")
         return None
     champion = getattr(state, "locked_champ_id", None)
     if not champion:
+        # Asked before the lock too (each selection built ahead): not once only
+        log.debug("[OWN_CIRCLE] No circle on your skin: your champion is not locked yet")
         return None
     if champion in (getattr(state, "opponent_champion_ids", None) or ()):
         _skip(f"the other team shows your champion ({champion})")
@@ -65,4 +70,5 @@ def own_circle_target(state, kit=None, library: Optional[Path] = None
     if skin is not None and int(skin) // 1000 != int(champion):
         _skip(f"skin {skin} is not champion {champion}'s")
         return None
+    log.debug(f"[OWN_CIRCLE] Your champion {champion} ({alias}), skin {skin}, kit {Path(kit).name}")
     return str(kit), alias, skin
