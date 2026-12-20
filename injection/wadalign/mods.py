@@ -12,7 +12,8 @@ changing any archive's table of contents:
 2. a BIN that does not fit stays reachable at its own path: some of its
    objects go into borrowed slots, and its own slot keeps the others and links
    to those (ModPlacer.place_hosted: a map's BIN keeps its map skins and game
-   modes, which the game reads before following links);
+   modes, which the game reads before following links). Not the interface's
+   (UI.wad.client): one of its BINs fits its slot or is left out;
 3. any other file that does not fit (a font, a texture) goes once into a slot
    that holds it: one of the same files' own slots when several carry the same
    bytes, else a borrowed slot. The BINs that name it, the mod's own and the
@@ -182,6 +183,15 @@ def _slot_reachable(slot_wad: str, owner: Optional[str]) -> bool:
     return champion is None or champion == owner
 
 
+def links_borrowed_files(wad: str) -> bool:
+    """Whether a BIN of *wad* may link parts of itself put in borrowed slots:
+    any but the interface's (UI.wad.client, UI.fr_FR.wad.client). A cursor's or
+    health bars' BIN linking its parts there crashed the game as its loading
+    screen opened; a champion's, a map's or the fonts' (Bootstrap) BIN linking
+    them loads."""
+    return not os.path.basename(wad).lower().startswith("ui.")
+
+
 @dataclass
 class ModFile:
     wad: str  # the WAD's name in the package (Bootstrap.windows.wad.client)
@@ -325,6 +335,12 @@ def package_wads(path: Path) -> frozenset:
         return _package_wads(str(path), st.st_size, st.st_mtime_ns)
     except (OSError, ValueError, zipfile.BadZipFile):
         return frozenset()
+
+
+def has_interface_wads(path: Path) -> bool:
+    """Whether a package has files for the interface's WADs, whose BINs
+    links_borrowed_files refuses."""
+    return any(name.startswith("ui.") for name in package_wads(path))
 
 
 def package_maps(path: Path) -> List[int]:
@@ -764,6 +780,11 @@ _READ_BY_NAME = re.compile(r"loadscreen|chromapreview|/hud/|icon", re.I)
 _FONT_FILE = re.compile(r"\.(?:ttf|otf|ttc)$", re.I)
 _FONTS_BIN = "ux/fonts"  # the game's fonts, per language
 _FONT_WADS = ("UI.wad.client", "Bootstrap.windows.wad.client")  # both ship the fonts
+# Whether the fonts of other languages lend their slots (font_hosts). Off: real
+# matches with the skill guides crashed before the loading screen while a file
+# was hosted in the Greek font's slot, and the cause was not settled; the mods
+# have been played without these slots since, with nothing left out for it
+BORROW_FONT_SLOTS = False
 
 
 def _font_strings(v: Value, out: Set[str]) -> None:
@@ -820,10 +841,12 @@ def font_hosts(builder) -> Tuple[List[Tuple[str, int, dict, str]], Dict[Tuple[st
     each: what a custom skin's mesh or voice pack needs), in UI.wad.client,
     with their twins in the other WAD shipping the fonts: a file hosted there
     is written in both, whichever the game reads. A font whose two copies
-    differ is not borrowed. None when the fonts' description cannot be read."""
+    differ is not borrowed. None when the fonts' description cannot be read.
+    Nothing while BORROW_FONT_SLOTS is off."""
     from .build import _wkey
 
-    return [], {}  # test: borrow no font slot
+    if not BORROW_FONT_SLOTS:
+        return [], {}
 
     wads = [w for w in (builder.game_wad(n) for n in _FONT_WADS) if w]
     locales = builder.client_locales()
@@ -1283,7 +1306,9 @@ class ModPlacer:
             return False
         if self.place_hosted(wad, ph, slot, data):
             return True
-        log.warning(f"[WADALIGN] {self.label}: left out BIN {ph:#018x} ({len(data):,} B): no slot holds it")
+        why = ("no slot holds it" if links_borrowed_files(wad)
+               else "it does not fit its slot, and the game cannot load an interface BIN in parts")
+        log.warning(f"[WADALIGN] {self.label}: left out BIN {ph:#018x} ({len(data):,} B): {why}")
         return False
 
     def place_hosted(self, wad: str, ph: int, slot: dict, data: bytes) -> bool:
@@ -1299,12 +1324,14 @@ class ModPlacer:
            a champion's CharacterRecord stays, _KEEP_IN_PLACE).
 
         Hosted objects go in Global, or in a slot of the same champion's WADs.
-        """
+        Never the interface's (links_borrowed_files)."""
         try:
             self._write(wad, slot, data, f"mod|bin|{ph}")
             return True
         except ValueError:
             pass
+        if not links_borrowed_files(wad):
+            return False
         pb = PropBin.parse(data)
         objects = list(zip(pb.classes, pb.objects))
         movable = [i for i, (c, _o) in enumerate(objects) if c not in _KEEP_IN_PLACE]

@@ -191,6 +191,34 @@ class BinTests(ModCase):
         real = [o for o, c in zip(hosted.objects, hosted.classes) if c != DUMMY_CLASS]
         self.assertEqual(real, PropBin.parse(big).objects)
 
+    def test_an_interface_bin_too_big_is_left_out_not_put_in_borrowed_slots(self):
+        """The game crashed opening its loading screen on a cursor's BIN linking
+        its parts in borrowed slots"""
+        cursor = "ux/hud/globals"
+        make_wad(self.final / "UI.wad.client", {path_hash(cursor): make_frame(noise(1500, 12), 3),
+                                               path_hash(ATLAS): make_frame(noise(4000, 13), 3)})
+        mod = mod_package(self.root / "cursor.fantome", {"UI.wad.client": {
+            cursor: noisy_prop(size=5000, seed=21), ATLAS: b"DDS " + noise(3000, 14)}})
+        b = PatchBuilder(self.final, 11)
+        with self.assertLogs("tracer", level="WARNING") as logs:
+            self.assertTrue(b.add(mod))
+        p = b.patch()
+
+        self.assertEqual([Path(w.game).name for w in p.wads], ["UI.wad.client"])
+        self.assertEqual(b.used_pool, set())
+        self.assertEqual(len(p.wads[0].slots), 1)  # the texture, not the BIN
+        self.assertTrue(any("left out BIN" in line and "interface BIN" in line for line in logs.output))
+
+    def test_only_the_interface_s_bins_never_link_borrowed_files(self):
+        from injection.wadalign.mods import links_borrowed_files
+
+        final = Path("C:/Riot Games/League of Legends/Game/DATA/FINAL")
+        for wad in ("Champions/Viego.wad.client", "Maps/Shipping/Map11.wad.client", "Bootstrap.windows.wad.client",
+                    "Global.wad.client"):
+            self.assertTrue(links_borrowed_files(str(final / wad)), wad)
+        for wad in ("UI.wad.client", "UI.fr_FR.wad.client"):
+            self.assertFalse(links_borrowed_files(str(final / wad)), wad)
+
     def test_two_mods_never_take_the_same_borrowed_slot(self):
         # Two WADs the same game loads (another map's would not be placed)
         make_wad(self.final / "Maps" / "Shipping" / "Common.wad.client", {path_hash(MAP_BIN): make_frame(noise(1500, 10), 3)})
@@ -945,7 +973,18 @@ class FontHostTests(ModCase):
         self.assertEqual(mods_module.other_language_fonts(fonts_bin(), {"fr_fr"}), sorted([F_JA, F_KO]))
         self.assertEqual(mods_module.other_language_fonts(fonts_bin(), {"ja_jp"}), sorted([F_FR, F_KO]))
 
+    def lend_font_slots(self):
+        patcher = patch.object(mods_module, "BORROW_FONT_SLOTS", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_no_font_lends_its_slot_while_borrowing_them_is_off(self):
+        self.assertFalse(mods_module.BORROW_FONT_SLOTS)
+        b = PatchBuilder(self.final, 11)
+        self.assertEqual([row[0] for row in b.host_pool().slots if row[0].endswith((".ttf", ".otf"))], [])
+
     def test_a_big_file_goes_in_such_a_font_s_slot_in_both_wads_shipping_it(self):
+        self.lend_font_slots()
         mesh = b'3"\x11\x00' + noise(40000, 70)  # bigger than any slot of Global
         new_mesh = "ASSETS/Characters/Custom/Skin/body.skn"
         make_wad(self.final / "Maps" / "Shipping" / "Map11.wad.client",
@@ -968,6 +1007,7 @@ class FontHostTests(ModCase):
 
     def test_a_font_slot_whose_twin_another_mod_wrote_is_not_borrowed(self):
         # A font mod replaces that font in one of the two WADs: both copies go together or not at all
+        self.lend_font_slots()
         mesh = b'3"\x11\x00' + noise(40000, 70)
         new_mesh = "ASSETS/Characters/Custom/Skin/body.skn"
         make_wad(self.final / "Maps" / "Shipping" / "Map11.wad.client",
