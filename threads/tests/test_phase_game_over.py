@@ -73,5 +73,57 @@ class GameLeftRestoreTests(unittest.TestCase):
                 self.manager.reapply_for_reconnect.assert_not_called()
 
 
+class SwiftplayReadyCheckTests(unittest.TestCase):
+    """Swiftplay's champion select lasts about a second before the game starts,
+    too short to write the mods: they are written at the ready check."""
+
+    def setUp(self):
+        import threading
+
+        self.state = SharedState()
+        self.state.is_swiftplay_mode = True
+        self.swiftplay = MagicMock()
+        self.swiftplay._apply_lock = threading.Lock()
+        self.swiftplay._injection_triggered = True
+        self.handler = PhaseHandler(MagicMock(), self.state, injection_manager=MagicMock(),
+                                    swiftplay_handler=self.swiftplay)
+        patcher = patch("threads.handlers.phase_handler.threading.Thread")
+        self.thread = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_mods_are_written_at_the_ready_check(self):
+        self.state.swiftplay_extracted_mods = ["danger-guides"]
+        self.handler.handle_phase_change("ReadyCheck", "Matchmaking")
+        self.thread.assert_called_once()
+        self.assertIs(self.thread.call_args.kwargs["target"], self.swiftplay.run_swiftplay_injection)
+        self.thread.return_value.start.assert_called_once()
+
+    def test_nothing_to_write_at_the_ready_check(self):
+        self.state.swiftplay_extracted_mods = []
+        self.handler.handle_phase_change("ReadyCheck", "Matchmaking")
+        self.thread.assert_not_called()
+
+    def test_a_ready_check_of_another_queue_writes_nothing(self):
+        self.state.is_swiftplay_mode = False
+        self.state.swiftplay_extracted_mods = ["danger-guides"]
+        with patch.object(self.handler, "_request_ui_destruction"):
+            self.handler.handle_phase_change("ReadyCheck", "Matchmaking")
+        self.thread.assert_not_called()
+
+    def test_back_in_the_queue_the_mods_are_put_back(self):
+        """Written at a ready check someone declined: restored, then made again"""
+        self.state.swiftplay_extracted_mods = []
+        self.swiftplay.trigger_swiftplay_injection.side_effect = (
+            lambda: setattr(self.swiftplay, "_injection_triggered", True))
+        self.handler.handle_phase_change("Matchmaking", "ReadyCheck")
+        self.handler.injection_manager.restore_game_files.assert_called_once()
+        self.swiftplay.trigger_swiftplay_injection.assert_called_once()
+
+    def test_mods_still_waiting_are_not_made_again(self):
+        self.state.swiftplay_extracted_mods = ["danger-guides"]
+        self.handler.handle_phase_change("Matchmaking", "Lobby")
+        self.swiftplay.trigger_swiftplay_injection.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

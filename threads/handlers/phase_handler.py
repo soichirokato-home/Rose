@@ -7,6 +7,7 @@ Handles phase-specific logic and UI management
 
 import json
 import logging
+import threading
 from lcu import LCU
 from lcu.core.lockfile import SWIFTPLAY_QUEUE_IDS
 from state import SharedState
@@ -81,17 +82,25 @@ class PhaseHandler:
                     self.injection_manager.forget_last_selection()
         if phase == "Matchmaking":
             # A queue starts: a patch left by a game that never happened (a
-            # dodge straight back into the queue) goes back now. Nothing is
-            # applied before champion select, Swiftplay included
+            # dodge straight back into the queue, a declined ready check) goes
+            # back now. Nothing is applied while queueing: Swiftplay's mods are
+            # written at the ready check, the others' in champion select
             if self.injection_manager:
                 self.injection_manager.restore_game_files()
                 self.injection_manager.forget_last_selection()
             if self.state.is_swiftplay_mode:
                 log.info("[phase] Matchmaking phase detected in Swiftplay mode - triggering injection")
                 if self.swiftplay_handler:
-                    self.swiftplay_handler.monitor_swiftplay_matchmaking()
-                    if not self.swiftplay_handler._injection_triggered:
-                        self.swiftplay_handler.trigger_swiftplay_injection()
+                    handler = self.swiftplay_handler
+                    # Back in the queue after a ready check (declined by
+                    # someone): what was written then went back just above, and
+                    # its mods were used up: they are put back for the next match
+                    if (handler._injection_triggered and not self.state.swiftplay_extracted_mods
+                            and not handler._apply_lock.locked()):
+                        handler._injection_triggered = False
+                    handler.monitor_swiftplay_matchmaking()
+                    if not handler._injection_triggered:
+                        handler.trigger_swiftplay_injection()
         
         elif phase == "ChampSelect":
             # Swiftplay/Quickplay queue ID fallback - handles race condition where game_mode_detector
@@ -172,6 +181,14 @@ class PhaseHandler:
         elif phase == "ReadyCheck":
             if not self.state.is_swiftplay_mode:
                 self._request_ui_destruction()
+            elif self.state.swiftplay_extracted_mods and self.swiftplay_handler:
+                # Swiftplay's champion select lasts about a second before the
+                # game starts, too short to write the mods (the write stops as
+                # the game starts): they are written once the match is found,
+                # with no game running yet. Champion select's run is the fallback
+                log.info("[phase] ReadyCheck in Swiftplay mode - writing the mods before the game starts")
+                threading.Thread(target=self.swiftplay_handler.run_swiftplay_injection,
+                                 daemon=True, name="SwiftplayInjection-ReadyCheck").start()
         
         else:
             # Exit champ select or other phases
