@@ -760,16 +760,21 @@ class WadAlignBackend:
         play (own_circle.with_own_circle), when own_circle_source names your
         champion, your skin and the kit; else as they are."""
         if not packages or self.final_dir is None:
+            log.debug(f"[OWN_CIRCLE] Not asked: {len(packages or [])} package(s), game folder "
+                      f"{'unknown' if self.final_dir is None else 'known'}")
             return packages
         from ..wadalign.own_circle import skins_last
 
         packages = skins_last(packages, self.final_dir)
+        source = getattr(self.own_circle_source, "__qualname__", repr(self.own_circle_source))
+        log.debug(f"[OWN_CIRCLE] Asked for {len(packages)} package(s) ({source})")
         try:
             target = self.own_circle_source()
         except Exception as e:  # noqa: BLE001 - the packages go as they are
-            log.debug(f"[BACKEND] Could not read your champion for the circle: {e}")
+            log.warning(f"[OWN_CIRCLE] Could not read your champion for the circle: {type(e).__name__}: {e}")
             return packages
         if not target:
+            log.debug("[OWN_CIRCLE] No target: the packages go as they are")
             return packages
         from ..wadalign.own_circle import with_own_circle
 
