@@ -146,11 +146,11 @@ class GameFilesPatched(ValueError):
 
 # ------------------------------------------------------------ payload makers
 
-def pad_prop_exact(raw_bin: bytes, target_size: int) -> bytes:
+def pad_prop_exact(raw_bin: bytes, target_size: int, dummy_index: int = 100) -> bytes:
     """Pad a PROP v3 binary to exact target_size with valid dummy PROP objects.
 
-    The dummies' paths come from the BIN's own bytes: BINs loaded together (a
-    stub and the parts it links, or two mods' placed apart) share no object.
+    The dummies' paths start at *dummy_index*: BINs loaded together (a stub
+    and the parts it links) take different ranges, so no two share an object.
     """
     if len(raw_bin) == target_size:
         return raw_bin
@@ -165,15 +165,10 @@ def pad_prop_exact(raw_bin: bytes, target_size: int) -> bytes:
     max_per = overhead + max_str
     k = (need + max_per - 1) // max_per
     rem = need - overhead * k
-    taken = {pb.object_path(i) for i in range(pb.object_count)}
-    name = xx3(raw_bin) & 0xFFFFFFFF
-    for _ in range(k):
+    for i in range(k):
         slen = min(max_str, rem)
         rem -= slen
-        while name in taken or not name:
-            name = (name + 1) & 0xFFFFFFFF
-        taken.add(name)
-        pb.append_dummy(slen, path_hash=name)
+        pb.append_dummy(slen, path_index=dummy_index + i)
     out = pb.to_bytes()
     if len(out) != target_size:
         raise AssertionError(f"padded PROP is {len(out):,} B, expected {target_size:,} B")

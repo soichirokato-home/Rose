@@ -92,7 +92,7 @@ from utils.core.logging import get_logger
 from .bintree import (
     CONTAINERS, FILE, MAP, OPTION, STRING, STRUCTS, Value, decode_object, encode_object, fnv1a, rewrite_paths,
 )
-from .propbin import STRING_TYPE, PropBin, PropError
+from .propbin import PropBin
 from .textures import TEX_BGRA8, TEX_DXT5, TEX_HEADER, bgra_tex_as_dxt5, tex_info
 from .wad import decompress, holds_patch, make_frame, path_hash, prefix_budget, read_head_and_toc, wad_toc_data
 
@@ -634,14 +634,16 @@ def _reach(roots: List[int], read, known: Set[int], follow: Dict[int, int],
     return seen, names
 
 
-def pad_payload(data: bytes, usz: int) -> bytes:
-    """*data* brought to *usz* bytes, in a way its reader ignores."""
+def pad_payload(data: bytes, usz: int, dummy_index: int = 100) -> bytes:
+    """*data* brought to *usz* bytes, in a way its reader ignores. A BIN's
+    padding objects start at *dummy_index* (BINs loaded together take
+    different ranges)."""
     from .build import pad_bnk_exact, pad_prop_exact
 
     if len(data) == usz:
         return data
     if data[:4] == b"PROP":
-        return pad_prop_exact(data, usz)
+        return pad_prop_exact(data, usz, dummy_index)
     if data[:4] == b"BKHD":
         return pad_bnk_exact(data, usz)
     return data + b"\x00" * (usz - len(data))
@@ -995,31 +997,6 @@ class HostPool:
                             yield p, ph, e, wad
 
 
-def tft_only_objects(pb: PropBin) -> List[int]:
-    """The indexes of *pb*'s objects that are Teamfight Tactics' own, biggest
-    first: one of their own texts (a mode's or an event's name) starts with
-    "TFT", and no other object of the BIN refers to them. An object that only
-    mentions TFT somewhere (a list every mode reads) is not one."""
-    found = []
-    for i, blob in enumerate(pb.objects):
-        if b"TFT" not in blob:
-            continue
-        try:
-            texts = [blob[p.value_off + 2:p.end] for p in pb.properties(i) if p.type == STRING_TYPE]
-        except PropError:
-            continue
-        if any(t.startswith(b"TFT") for t in texts):
-            found.append(i)
-    if not found:
-        return []
-    named = {pb.object_path(i): i for i in found}
-    referred = set()
-    for i, blob in enumerate(pb.objects):
-        body = blob[4:]
-        referred |= {j for h, j in named.items() if j != i and struct.pack("<I", h) in body}
-    return sorted((i for i in found if i not in referred), key=lambda i: -len(pb.objects[i]))
-
-
 def _is_sound_pack(data: bytes) -> bool:
     """A Wwise pack of sounds (.wpk): "r3d2", then its version (an animation
     or a mesh of the same first bytes goes on with letters)."""
@@ -1059,8 +1036,8 @@ class ModPlacer:
         self.borrow_freed = True
         self.chunks: List[Tuple[str, dict, bytes]] = []
         # Hosted files whose slot is chosen and whose bytes are made at the end,
-        # in parallel: (WAD, slot, payload, key, the slot's path hash)
-        self._deferred: List[Tuple[str, dict, bytes, str, int]] = []
+        # in parallel: (WAD, slot, payload, key, dummy index, the slot's path hash)
+        self._deferred: List[Tuple[str, dict, bytes, str, int, int]] = []
         self._frames: Dict[bytes, int] = {}  # sha256 -> length of the file's level-3 frame
         # The map's main BIN as this mod leaves it (the builder's until then),
         # and whether GameData rebuilt it (it is then placed with its particle
@@ -1123,10 +1100,11 @@ class ModPlacer:
         self.used_slots.add(key)
         return True
 
-    def _write(self, wad: str, slot: dict, payload: bytes, key: str, thorough: bool = False) -> None:
-        self.chunks.append((wad, slot, self._made(slot, payload, key, thorough)))
+    def _write(self, wad: str, slot: dict, payload: bytes, key: str, dummy_index: int = 100,
+               thorough: bool = False) -> None:
+        self.chunks.append((wad, slot, self._made(slot, payload, key, dummy_index, thorough)))
 
-    def _made(self, slot: dict, payload: bytes, key: str, thorough: bool = False) -> bytes:
+    def _made(self, slot: dict, payload: bytes, key: str, dummy_index: int, thorough: bool = False) -> bytes:
         """*payload*'s bytes for *slot*: raw in an uncompressed slot, else as a
         padded zstd frame aligned to the slot (ValueError: it does not fit).
         *thorough*: a big file tries the slow levels too (a file that has no
@@ -1142,7 +1120,7 @@ class ModPlacer:
         big = len(payload) >= _FAST_ONLY_ABOVE
         max_level = 22 if thorough or not big else 9
         # Compressed with the settings for the file's own size: the padding then adds a few bytes
-        return self.b.chunks.aligned(pad_payload(payload, slot["usz"]), slot, key,
+        return self.b.chunks.aligned(pad_payload(payload, slot["usz"], dummy_index), slot, key,
                                      min_level=19 if thorough and big else 3,
                                      zero_filler=True, max_level=max_level, size_hint=len(payload))[0]
 
@@ -1172,6 +1150,7 @@ class ModPlacer:
         if not self.defer:
             return self._host(data, key, ext, owner)
         frame_len = self._frame_len(data)
+        dummy_index = 1000 * (len(self.chunks) + len(self._deferred) + 1)
         for path, ph, slot, wad in self._hosts().candidates(len(data), frame_len, self._free, ext, data[:4],
                                                              self.side, owner):
             # Zero padding adds a few bytes per 128 KiB block, and changes how the
@@ -1180,7 +1159,7 @@ class ModPlacer:
             if slot["type"] == 3 and prefix_budget(slot["csz"]) < frame_len + 8 + margin:
                 continue
             self._claim(wad, ph)
-            self._deferred.append((wad or self.b.global_wad, slot, data, f"{key}|{ph}", ph))
+            self._deferred.append((wad or self.b.global_wad, slot, data, f"{key}|{ph}", dummy_index, ph))
             return path
         return None
 
@@ -1191,14 +1170,14 @@ class ModPlacer:
             return
 
         def make(job):
-            _wad, slot, data, key, _ph = job
-            return self._made(slot, data, key)
+            _wad, slot, data, key, dummy_index, _ph = job
+            return self._made(slot, data, key, dummy_index)
         try:
             with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
                 made = list(pool.map(make, jobs))
         except ValueError as e:
             raise DeferredMisfit(str(e)) from e
-        for (wad, slot, _data, _key, ph), aligned in zip(jobs, made):
+        for (wad, slot, _data, _key, _di, ph), aligned in zip(jobs, made):
             self.chunks.append((wad, slot, aligned))
             self._write_twins(wad, ph, aligned)
 
@@ -1208,10 +1187,12 @@ class ModPlacer:
         A slot of the file's own extension (*ext*) is preferred. *owner*: the
         champion whose WADs the file belongs to (_slot_reachable)."""
         frame_len = self._frame_len(data)  # a slot that holds this always takes the file
+        # Its padding objects never share a path with the BIN linking it, nor a sibling part
+        dummy_index = 1000 * (len(self.chunks) + 1)
         for path, ph, slot, wad in self._hosts().candidates(len(data), frame_len, self._free, ext, data[:4],
                                                              self.side, owner):
             try:
-                self._write(wad or self.b.global_wad, slot, data, f"{key}|{ph}")
+                self._write(wad or self.b.global_wad, slot, data, f"{key}|{ph}", dummy_index)
             except ValueError:
                 continue  # its compressed bytes do not fit this one
             self._claim(wad, ph)
@@ -1334,15 +1315,12 @@ class ModPlacer:
         """Writes a BIN to its slot, hosting objects in Global when it does not fit:
 
         1. the whole BIN in its own slot;
-        2. for a BIN of Global's (every game reads them), only as many of TFT's
-           own objects as it takes (tft_only_objects): what League's games
-           use stays where the game put it;
-        3. its particle definitions (VfxSystemDefinitionData) hosted, every other
+        2. its particle definitions (VfxSystemDefinitionData) hosted, every other
            object kept in its own slot: a map's BIN must keep its map skins and
            game modes there (the game reads them before it follows links), and
            particle definitions are most of its size;
-        4. its biggest objects hosted, until the rest fits;
-        5. every object hosted, its slot only linking them (not for a map's BIN;
+        3. its biggest objects hosted, until the rest fits;
+        4. every object hosted, its slot only linking them (not for a map's BIN;
            a champion's CharacterRecord stays, _KEEP_IN_PLACE).
 
         Hosted objects go in Global, or in a slot of the same champion's WADs.
@@ -1358,9 +1336,6 @@ class ModPlacer:
         objects = list(zip(pb.classes, pb.objects))
         movable = [i for i, (c, _o) in enumerate(objects) if c not in _KEEP_IN_PLACE]
         plans = []
-        if os.path.normcase(os.path.abspath(wad)) == os.path.normcase(self.b.global_wad):
-            tft = [i for i in tft_only_objects(pb) if objects[i][0] not in _KEEP_IN_PLACE]
-            plans += [tft[:n] for n in (8, 32, 128) if n < len(tft)] + ([tft] if tft else [])
         vfx = [i for i in movable if objects[i][0] == VFX_CLASS]
         if vfx:
             plans.append(vfx)

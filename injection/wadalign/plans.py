@@ -52,7 +52,7 @@ class Plan:
 
 # The placement rules' version: a change to how packages are placed gives every
 # package a new key, so no placement made by the older rules is used again
-RULES = 20
+RULES = 19
 # The skin rules' own version, for Rose's skin packages (named by their skin
 # or chroma ID): their placements alone are made again when it changes. 2:
 # Rose 1.6.2 placed some of them by the general mod rules (Viego, Jinx...). 3:

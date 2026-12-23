@@ -302,11 +302,10 @@ class PropBin:
         self.dependencies.append(dep)
         return True
 
-    def append_dummy(self, string_len: int, path_index: int = 0, path_hash: int | None = None) -> None:
+    def append_dummy(self, string_len: int, path_index: int = 0) -> None:
         if not 0 <= string_len <= DUMMY_STRING_MAX:
             raise PropError(f"dummy string length {string_len} out of range")
-        if path_hash is None:
-            path_hash = DUMMY_PATH_BASE + path_index
+        path_hash = DUMMY_PATH_BASE + path_index
         if any(self.object_path(i) == path_hash for i in range(len(self.objects))):
             raise PropError(f"dummy path hash {path_hash:#010x} already exists")
         blob = (

@@ -13,7 +13,7 @@ from injection.wadalign import mods as mods_module
 from injection.wadalign.build import PatchBuilder
 from injection.wadalign.mods import (
     _host_order, _is_sound_pack, hash_offsets, pad_payload, prop_strings, raw_slot_takes, tex_as_dds,
-    tft_only_objects, wanted_hashes,
+    wanted_hashes,
 )
 from injection.wadalign.propbin import PropBin
 from injection.wadalign.wad import decompress, holds_patch, make_frame, path_hash
@@ -313,13 +313,9 @@ class PaddingTests(unittest.TestCase):
         self.assertEqual(pad_payload(font, 150), font + b"\x00" * 50)
         self.assertEqual(pad_payload(font, 100), font)
 
-    def test_padding_names_differ_between_bins_and_come_off(self):
-        one, two = (noisy_prop([FONT_SMALL], seed=n) for n in (1, 2))
-        padded = [PropBin.parse(pad_payload(raw, 150_000)) for raw in (one, two)]  # three padding objects each
-        names = [{pb.object_path(i) for i in range(1, pb.object_count)} for pb in padded]
-        self.assertEqual([len(n) for n in names], [3, 3])
-        self.assertFalse(names[0] & names[1])
-        self.assertEqual([pb.without_padding().to_bytes() for pb in padded], [one, two])
+    def test_padding_comes_off(self):
+        raw = noisy_prop([FONT_SMALL], seed=1)
+        self.assertEqual(PropBin.parse(pad_payload(raw, 150_000)).without_padding().to_bytes(), raw)
 
     def test_prop_strings_reads_only_real_strings(self):
         data = prop([FONT_SMALL, "DATA/Characters/Turret/Turret.bin"])
@@ -349,22 +345,6 @@ class GlobalBinTests(ModCase):
         pb = PropBin(3, [], [0x12345678] * len(rows), [
             named_object(h, t, 0xAAAA0004 if h == 0xAAAA0001 else 0) for h, t in rows])
         return pb
-
-    def test_only_tft_s_own_objects_nothing_refers_to(self):
-        self.assertEqual(tft_only_objects(self.objects()), [4])
-
-    def test_it_keeps_every_object_the_game_s_modes_use(self):
-        game = self.objects().to_bytes()
-        make_wad(self.final / "Global.wad.client", {
-            path_hash(self.BIN): make_frame(game, 3),
-            **{path_hash(p): make_frame(noise(20000, i), 3) for i, p in enumerate(HOSTS)}})
-        mod = mod_package(self.root / "camera.fantome", {"Global.wad.client": {self.BIN: self.objects(27).to_bytes()}})
-        b = PatchBuilder(self.final, 11)
-        self.assertTrue(b.add(mod))
-        stub = PropBin.parse(self.slot_bytes(b.patch(), "Global.wad.client", self.BIN))
-        kept = {stub.object_path(i) for i in range(stub.object_count)}
-        self.assertEqual(kept & set(range(0xAAAA0001, 0xAAAA0006)), {0xAAAA0001, 0xAAAA0002, 0xAAAA0003, 0xAAAA0004})
-        self.assertEqual(len(stub.dependencies), 1)
 
     def test_a_mod_changing_the_same_file_is_told_with_the_other(self):
         game = self.objects(200).to_bytes()
