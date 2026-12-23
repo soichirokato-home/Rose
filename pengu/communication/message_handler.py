@@ -390,9 +390,6 @@ class MessageHandler:
             self._handle_diagnostics_clear(payload)
         elif payload_type == "stop-injection":
             self._handle_stop_injection(payload)
-        elif payload_type == "bisect-reconnect":
-            if self.injection_manager:
-                self.injection_manager.start_bisection()
         elif payload_type == "diagnostics-delete":
             self._handle_diagnostics_delete(payload)
         elif payload_type == "diagnostics-clear-category":
@@ -852,6 +849,8 @@ class MessageHandler:
                 fl = (fix or "").lower()
                 if code in own_texts:
                     return {"code": code, "text": own_texts[code]}
+                if code == "MODS_LEFT_OUT":
+                    return {"code": code, "text": msg}  # the panel reads the mods' names from it
 
                 # Filter out "not actually an error" noise
                 if "injection skipped" in ml and "base skin selected" in ml:

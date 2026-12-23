@@ -482,8 +482,6 @@ class InjectionManager:
         *status* is told how it goes, for the reconnect screen"""
         if not self._initialized:
             return
-        # The reconnect screen's button starts a bisection with them (start_bisection)
-        self._reconnect_callbacks = (still_reconnecting, status)
 
         def run():
             try:
@@ -528,23 +526,6 @@ class InjectionManager:
 
         cleanup = threading.Thread(target=cleanup_thread, daemon=True, name="CleanupThread")
         cleanup.start()
-
-    def start_bisection(self):
-        """The reconnect screen's button: on a background thread, find over this
-        match's reconnects which champion's files of the mods crash the game"""
-        callbacks = getattr(self, "_reconnect_callbacks", None)
-        if not self._initialized or callbacks is None:
-            log.info("[INJECT] No reconnect under way: nothing to find")
-            return
-        still_reconnecting, status = callbacks
-
-        def run():
-            try:
-                self.injector.start_bisection(still_reconnecting, status=status)
-            except Exception as e:  # noqa: BLE001 - the reconnect goes on without it
-                log.warning(f"[INJECT] Could not start finding the crashing champion: {e}")
-
-        threading.Thread(target=run, daemon=True, name="ReconnectBisect").start()
 
     def stop_injection_by_user(self):
         """Stop the injection so the game can start without mods"""

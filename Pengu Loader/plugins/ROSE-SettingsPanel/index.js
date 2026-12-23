@@ -2150,20 +2150,6 @@
     });
     container.appendChild(button);
 
-    // Find, over this match's reconnects, which champion's mod files crash the game as it loads
-    const bisect = document.createElement("lol-uikit-flat-button");
-    bisect.className = "rose-bisect";
-    bisect.setAttribute("margin-right", "10px");
-    _bisectButtons.add(bisect);
-    resetBisectButton(bisect);
-    bisect.addEventListener("click", () => {
-      if (!bridge || bisect.hasAttribute("disabled")) return;
-      bridge.send({ type: "bisect-reconnect" });
-      bisect.setAttribute("disabled", "true");
-      labelBisectButton(bisect);
-    });
-    container.appendChild(bisect);
-
     const status = document.createElement("span");
     status.className = "rose-reconnect-status";
     status.style.cssText = "margin-right: 10px; align-self: center; color: #a09b8c; font-size: 12px;";
@@ -2205,25 +2191,9 @@
     labelStopInjectionButton(button);
   }
 
-  const _bisectButtons = new Set();
-  function labelBisectButton(button) {
-    button.title = t(
-      "Each reconnect gets the mods for half of the champions still suspected, until one is left (Rose's log tells it)",
-    );
-    button.textContent = button.hasAttribute("disabled")
-      ? t("Finding the crashing champion")
-      : t("Find the crashing champion");
-  }
-
-  function resetBisectButton(button) {
-    button.removeAttribute("disabled");
-    labelBisectButton(button);
-  }
-
   // Menus on screen follow a language change
   window.addEventListener("rose-i18n-changed", () => {
     _stopInjectionButtons.forEach(labelStopInjectionButton);
-    _bisectButtons.forEach(labelBisectButton);
     _reconnectStatusLabels.forEach(labelReconnectStatus);
     const navItem = document.querySelector("lol-uikit-navigation-item.menu_item_Golden.Rose");
     if (settingsPanel && document.getElementById(PANEL_ID) && navItem) {
@@ -2246,7 +2216,6 @@
     // Keep it disabled only while the same game is running or reconnecting
     if (["InProgress", "Reconnect", "GameStart"].includes(payload?.phase)) return;
     _stopInjectionButtons.forEach(resetStopInjectionButton);
-    _bisectButtons.forEach(resetBisectButton);
     _reconnectMods = null;
     _reconnectStatusLabels.forEach(labelReconnectStatus);
   }
@@ -6219,6 +6188,22 @@
               t('Fix: retry the next game. If it keeps happening, increase "Injection Threshold (seconds)" and click Save.'),
             ],
           };
+        }
+
+        if (code === "MODS_LEFT_OUT") {
+          // "Mod not in this game: <mod> (same files as <mods>)" (backend.py, _report_left_out)
+          const m = raw.match(/Mod (not|only partly) in this game: (.*?)(?: \(same files as (.*)\))?$/);
+          if (m) {
+            return {
+              title:
+                m[1] === "not"
+                  ? t("Not in the last game: {mod}", { mod: m[2] })
+                  : t("Only partly in the last game: {mod}", { mod: m[2] }),
+              details: m[3]
+                ? [t("It changes the same files as {mods}. Turn one of them off.", { mods: m[3] })]
+                : [t("Rose could not place it, or not in time. Rose's log says why.")],
+            };
+          }
         }
 
         // Fallback: show raw error text as-is.

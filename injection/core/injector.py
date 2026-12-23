@@ -301,10 +301,6 @@ class SkinInjector:
         telling *status* how it goes (the reconnect screen)"""
         return self.backend.reapply_for_reconnect(still_reconnecting, status=status)
 
-    def start_bisection(self, still_reconnecting, status=None) -> bool:
-        """The user asked to find which champion's files crash the game"""
-        return self.backend.start_bisection(still_reconnecting, status=status)
-
     def forget_last_selection(self):
         """The match is over, or a new queue starts: no reconnect applies it again"""
         self.backend.forget_last_selection()

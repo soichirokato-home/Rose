@@ -13,7 +13,7 @@ from injection.wadalign import mods as mods_module
 from injection.wadalign.build import PatchBuilder
 from injection.wadalign.mods import (
     _host_order, _is_sound_pack, hash_offsets, pad_payload, prop_strings, raw_slot_takes, tex_as_dds,
-    wanted_hashes,
+    tft_only_objects, wanted_hashes,
 )
 from injection.wadalign.propbin import PropBin
 from injection.wadalign.wad import decompress, holds_patch, make_frame, path_hash
@@ -313,6 +313,14 @@ class PaddingTests(unittest.TestCase):
         self.assertEqual(pad_payload(font, 150), font + b"\x00" * 50)
         self.assertEqual(pad_payload(font, 100), font)
 
+    def test_padding_names_differ_between_bins_and_come_off(self):
+        one, two = (noisy_prop([FONT_SMALL], seed=n) for n in (1, 2))
+        padded = [PropBin.parse(pad_payload(raw, 150_000)) for raw in (one, two)]  # three padding objects each
+        names = [{pb.object_path(i) for i in range(1, pb.object_count)} for pb in padded]
+        self.assertEqual([len(n) for n in names], [3, 3])
+        self.assertFalse(names[0] & names[1])
+        self.assertEqual([pb.without_padding().to_bytes() for pb in padded], [one, two])
+
     def test_prop_strings_reads_only_real_strings(self):
         data = prop([FONT_SMALL, "DATA/Characters/Turret/Turret.bin"])
         self.assertEqual(sorted(prop_strings(data).values()), sorted([FONT_SMALL, "DATA/Characters/Turret/Turret.bin"]))
@@ -321,6 +329,85 @@ class PaddingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def named_object(h: int, text: str, link: int = 0) -> bytes:
+    """An object with a text and a link to another object."""
+    t = text.encode()
+    return (struct.pack("<IH", h, 2) + struct.pack("<IBH", 0x11112222, 0x10, len(t)) + t
+            + struct.pack("<IBI", 0x33334444, 132, link))
+
+
+class GlobalBinTests(ModCase):
+    """A BIN of Global's a few bytes too big for its slot (the camera mod's)."""
+    BIN = "data/globals/globals.bin"
+
+    def objects(self, extra=0):
+        filler = "".join(chr(65 + b % 26) for b in noise(6000, 77))
+        rows = [(0xAAAA0001, "League" + filler), (0xAAAA0002, "Camera" + "x" * extra), (0xAAAA0003, "ListsTFT"),
+                (0xAAAA0004, "TFT_Used"), (0xAAAA0005, "TFT_Mode" + filler[:900][::-1])]
+        pb = PropBin(3, [], [0x12345678] * len(rows), [
+            named_object(h, t, 0xAAAA0004 if h == 0xAAAA0001 else 0) for h, t in rows])
+        return pb
+
+    def test_only_tft_s_own_objects_nothing_refers_to(self):
+        self.assertEqual(tft_only_objects(self.objects()), [4])
+
+    def test_it_keeps_every_object_the_game_s_modes_use(self):
+        game = self.objects().to_bytes()
+        make_wad(self.final / "Global.wad.client", {
+            path_hash(self.BIN): make_frame(game, 3),
+            **{path_hash(p): make_frame(noise(20000, i), 3) for i, p in enumerate(HOSTS)}})
+        mod = mod_package(self.root / "camera.fantome", {"Global.wad.client": {self.BIN: self.objects(27).to_bytes()}})
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod))
+        stub = PropBin.parse(self.slot_bytes(b.patch(), "Global.wad.client", self.BIN))
+        kept = {stub.object_path(i) for i in range(stub.object_count)}
+        self.assertEqual(kept & set(range(0xAAAA0001, 0xAAAA0006)), {0xAAAA0001, 0xAAAA0002, 0xAAAA0003, 0xAAAA0004})
+        self.assertEqual(len(stub.dependencies), 1)
+
+    def test_a_mod_changing_the_same_file_is_told_with_the_other(self):
+        game = self.objects(200).to_bytes()
+        make_wad(self.final / "Global.wad.client", {
+            path_hash(self.BIN): make_frame(game, 3),
+            **{path_hash(p): make_frame(noise(20000, i), 3) for i, p in enumerate(HOSTS)}})
+        b = PatchBuilder(self.final, 11)
+        for name, placed in (("one", True), ("two", False)):
+            self.assertEqual(b.add(mod_package(self.root / f"{name}.fantome", {
+                "Global.wad.client": {self.BIN: self.objects(len(name) * 9).to_bytes()}})), placed)
+        self.assertEqual(b.patch().left_out, {"two.fantome": ["one.fantome"]})
+
+
+class NameCheckTests(ModCase):
+    """What a package's BINs name in borrowable slots is there (_check_names)."""
+
+    def chunk(self, b, host):
+        slot = b._slots(b.global_wad)[0][path_hash(host)]
+        return (b.global_wad, slot, b.chunks.aligned(pad_payload(noise(500, 5), slot["usz"]), slot, "x")[0])
+
+    def naming(self, host):
+        return ("Map11.wad.client", {"type": 3, "off": 0}, make_frame(prop([host]), 3))
+
+    def test_a_name_nothing_was_written_for(self):
+        b = PatchBuilder(self.final, 11)
+        mod = mod_package(self.root / "m.fantome", {"Map11.wad.client": {MAP_BIN: prop()}})
+        with self.assertRaisesRegex(ValueError, "not written"):
+            b._check_names([self.naming(HOSTS[0])], set(), mod)
+        self.assertEqual(b._check_names([self.naming(HOSTS[0]), self.chunk(b, HOSTS[0])], set(), mod), set())
+
+    def test_a_game_file_it_names_is_not_written_over(self):
+        b = PatchBuilder(self.final, 11)
+        mod = mod_package(self.root / "m.fantome", {"Map11.wad.client": {MAP_BIN: prop([HOSTS[0]])}})
+        needs = b._check_names([self.naming(HOSTS[0])], set(), mod)
+        self.assertEqual(needs, {path_hash(HOSTS[0])})
+        b._note_owner("m.fantome", [], set(), needs)
+        self.assertIn(path_hash(HOSTS[0]), b.used_pool)  # no later package borrows it
+
+        b = PatchBuilder(self.final, 11)
+        b._note_owner("first.fantome", [self.chunk(b, HOSTS[0])], set(), set())
+        with self.assertRaises(ValueError) as caught:
+            b._check_names([self.naming(HOSTS[0])], set(), mod)
+        self.assertEqual(caught.exception.others, ["first.fantome"])
 
 
 class LayerTests(ModCase):
@@ -774,6 +861,7 @@ class MapBinSlotTests(unittest.TestCase):
         b.map_id, b.plans = 11, None
         b.used_pool, b.used_slots = set(), set()
         b._map_bin_reserved = (set(), set())
+        b._check_names = lambda *_: set()  # its chunks are stand-ins
         b.map_bin = ("Map11.wad.client", {"off": 0}, b"game's", b"edited")
         b.map_rebuilt = True
         return b

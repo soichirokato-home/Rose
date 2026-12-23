@@ -302,10 +302,11 @@ class PropBin:
         self.dependencies.append(dep)
         return True
 
-    def append_dummy(self, string_len: int, path_index: int = 0) -> None:
+    def append_dummy(self, string_len: int, path_index: int = 0, path_hash: int | None = None) -> None:
         if not 0 <= string_len <= DUMMY_STRING_MAX:
             raise PropError(f"dummy string length {string_len} out of range")
-        path_hash = DUMMY_PATH_BASE + path_index
+        if path_hash is None:
+            path_hash = DUMMY_PATH_BASE + path_index
         if any(self.object_path(i) == path_hash for i in range(len(self.objects))):
             raise PropError(f"dummy path hash {path_hash:#010x} already exists")
         blob = (
@@ -315,6 +316,15 @@ class PropBin:
         )
         self.objects.append(blob)
         self.classes.append(DUMMY_CLASS_HASH)
+
+    def without_padding(self) -> "PropBin":
+        """This BIN without its padding objects (append_dummy): reading their
+        long strings for paths takes minutes over a big mod's BINs."""
+        head = struct.pack("<HIB", 1, DUMMY_FIELD_HASH, STRING_TYPE)
+        keep = [i for i, blob in enumerate(self.objects)
+                if self.classes[i] != DUMMY_CLASS_HASH or blob[4:11] != head or blob[13:].strip(DUMMY_BYTE)]
+        return PropBin(self.version, self.dependencies, [self.classes[i] for i in keep],
+                       [self.objects[i] for i in keep])
 
     def strip_to_skin_core(self, dep: str | bytes, root_hash: int, resolver_hash: int) -> bool:
         """Keep only root/resolver objects and a single dependency on the original skin bin."""

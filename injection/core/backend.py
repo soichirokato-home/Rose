@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 from config import GAME_EXECUTABLE_NAMES
-from utils.core.issue_reporter import report_issue
+from utils.core.issue_reporter import report_issue, resolve_issue
 from utils.core.logging import get_logger
 from utils.core.paths import get_user_data_dir
 
@@ -422,6 +422,22 @@ def _report_leftover_game(error: Exception) -> None:
     )
 
 
+def _report_left_out(packages: List[Path], patch: Patch) -> None:
+    """Tells, in Troubleshooting, the selected mods the last game does not hold
+    (whole), and which mods change the same files. The settings panel reads the
+    names from the text (describe in ROSE-SettingsPanel/index.js)."""
+    resolve_issue("MODS_LEFT_OUT")  # an earlier game's
+    for name in dict.fromkeys(Path(p).name for p in packages):
+        if name not in patch.skins:
+            how, others = "not", patch.left_out.get(name) or []
+        elif patch.partly.get(name):
+            how, others = "only partly", patch.partly[name]
+        else:
+            continue
+        report_issue("MODS_LEFT_OUT", "warning", f"Mod {how} in this game: {name}"
+                     + (f" (same files as {', '.join(others)})" if others else ""))
+
+
 def _report_repair(error: Exception) -> None:
     report_issue(
         "GAME_FILES_NEED_REPAIR",
@@ -517,12 +533,6 @@ class WadAlignBackend:
         self._last_applied: Optional[Tuple[Path, List[str]]] = None
         self._reconnects = 0
         self._reapplying = False
-        # Finding which champion's files of the mods crash the game (start_bisection)
-        self._bisection = None
-        # The packages the last patch wrote, every one (a reconnect's camera or
-        # map mods with the champions' test): what a bisection's record gives
-        # the game it was written for
-        self._last_written: List[str] = []
         # Building ahead: one worker, woken for the latest selection only
         self._prepared: Optional[_Prepared] = None
         # Other patches built ahead in this champion select, newest last: an
@@ -742,14 +752,13 @@ class WadAlignBackend:
         }
         # The game before this one is recorded (its log is whole now), and this one kept for later
         self._record_pending_game()
-        from .bisect import remember_game
+        from .game_history import remember_game
         remember_game(self._pending_game(), patch.skins)
-        self._last_written = list(patch.skins)
         if not self._reapplying:
             # A new game: its reconnects apply this selection, but the champions' mods
             self._last_applied = (mods_dir, list(mod_names))
             self._reconnects = 0
-            self._bisection = None
+            _report_left_out(packages, patch)
         built = "built ahead" if patch.prepared else f"build {t_apply - t_build:.2f}s"
         log.info(f"[BACKEND] Applied {', '.join(patch.skins)}: {patch.size:,} B in {len(patch.wads)} WAD(s) "
                  f"({built}, write {(t_end - t_apply) * 1000:.0f} ms, {(t_end - t0) * 1000:.0f} ms in all)")
@@ -1399,9 +1408,7 @@ class WadAlignBackend:
             log.info(f"[BACKEND] The game left its match (reconnect {self._reconnects}): the reconnect "
                      f"leaves out the mods of champions' files ({', '.join(left_out)})")
         mod_names = kept
-        bisecting = (self._bisection is not None and bool(left_out)
-                     and (not self._bisection.done or self._bisection.final is not None))
-        if not mod_names and not bisecting:
+        if not mod_names:
             log.info("[BACKEND] No mod is left to apply again for the reconnect")
             return False
         if preparing is not None:
@@ -1428,13 +1435,6 @@ class WadAlignBackend:
             return False
         if cancelled():
             return False
-        if bisecting:
-            # The bisection records the game that left (_bisection_step, start_bisection)
-            self._forget_pending_game()
-            # Placed on the game's own files: after the crashed game's patch went back
-            mod_names = mod_names + self._bisection_step(left_out)
-            if not mod_names or cancelled():
-                return False
         self._reapplying = True
         try:
             ok = self.apply_mods(mods_dir, mod_names, stop_callback=cancelled)
@@ -1450,103 +1450,12 @@ class WadAlignBackend:
                 written.extend(names)
         return ok
 
-    # -- finding the champion whose files crash the game (bisect.py)
-
-    def start_bisection(self, still_reconnecting: Callable[[], bool],
-                        status: Optional[Callable[[str, List[str]], None]] = None) -> bool:
-        """The user asked, on the reconnect screen, to find which champion's
-        files of the mods crash the game as it loads: the champions of the game
-        that crashed are suspected, and this reconnect writes the mods for half
-        of them (reapply_for_reconnect, again at every reconnect of the match)."""
-        from .bisect import Bisection, champion_of, last_game, record
-
-        selection = self._last_applied
-        if selection is None or self.final_dir is None:
-            log.info("[BISECT] No mod was applied in this match: nothing to find")
-            return False
-        mods_dir, mod_names = selection
-        game = last_game(self.final_dir)
-        if game is None or not game.champions:
-            log.info("[BISECT] The game's log does not tell its champions: nothing to find")
-            return False
-        covered = {champion_of(wad) for name in mod_names
-                   for wad in self._champion_wads(Path(mods_dir) / name)}
-        suspects = [c for c in game.champions if c.lower() in covered]
-        if not game.crashed_loading:
-            log.warning("[BISECT] The last game did not crash while loading: what a reconnect "
-                        "tells may not point at a champion")
-        log.info(f"[BISECT] Started: the suspects are the game's champions the mods change "
-                 f"({', '.join(suspects)})")
-        record(self._bisection_history(), game, suspects, self._last_written or mod_names, note="start")
-        self._forget_pending_game()  # the start's record is that game's
-        self._bisection = Bisection(suspects)
-        self._reconnects = 0
-        return self.reapply_for_reconnect(still_reconnecting, status=status)
-
-    def _bisection_step(self, champion_packages: List[str]) -> List[str]:
-        """The packages of champions' files this reconnect writes when a
-        bisection is under way: those packages kept to the champions it tests
-        now, written apart (absolute paths); [] else."""
-        from .bisect import filtered_package, last_game, record
-
-        bisection = self._bisection
-        if bisection is None or not champion_packages or self.final_dir is None:
-            return []
-        game = last_game(self.final_dir)
-        crashed = bool(game and game.crashed_loading)
-        if bisection.done:
-            if bisection.final is not None:
-                # The game given all but the champion found: its result is kept,
-                # and the reconnects after it go without the champions' mods
-                log.info(f"[BISECT] The game given every champion but the one found "
-                         f"({', '.join(bisection.final)}) "
-                         f"{'crashed while loading' if crashed else 'loaded'}")
-                record(self._bisection_history(), game, bisection.final,
-                       self._last_written or champion_packages, note="all but the found")
-                bisection.final = None
-            return []
-        if bisection.testing is not None:
-            log.info(f"[BISECT] The game given {', '.join(bisection.testing) or 'no champion'} "
-                     f"{'crashed while loading' if crashed else 'loaded'}")
-            record(self._bisection_history(), game, bisection.testing,
-                   self._last_written or champion_packages)
-        testing = bisection.step(crashed)
-        if bisection.done:
-            found = bisection.suspects[0] if bisection.suspects else None
-            log.info(f"[BISECT] Done after {bisection.steps - 1} test(s): "
-                     + (f"the files of {found} crash the game" if found else
-                        "no single champion's files crash it (a pair of them, or nothing of the mods)")
-                     + f". Tests: {bisection.history}")
-            testing = bisection.all_but_found()
-            if not testing:
-                return []
-            bisection.final = list(testing)
-            log.info(f"[BISECT] This reconnect writes the mods for every champion but "
-                     f"{found or 'none'} ({', '.join(testing)})")
-        else:
-            log.info(f"[BISECT] Test {bisection.steps}: the mods for {', '.join(testing)} "
-                     f"(suspects: {', '.join(bisection.suspects)})")
-        mods_dir = self._last_applied[0] if self._last_applied else Path(".")
-        out = []
-        for name in champion_packages:
-            package = Path(mods_dir) / name
-            try:
-                test = filtered_package(package, state_dir() / "bisect", testing,
-                                        set(self._champion_wads(package)))
-                # Placed now and kept: the reconnect writes what kept placements
-                # give, and builds nothing (the game would not wait for it)
-                with _FILES_LOCK:
-                    kept = place_and_keep(self.final_dir, test, self.map_id_source())
-                for line in kept.left_out:
-                    log.info(f"[BISECT] {line}")
-                out.append(str(test))
-            except Exception as e:  # noqa: BLE001 - this reconnect goes without the test
-                log.warning(f"[BISECT] Could not prepare {package.name} for the test: {e}")
-        return out
+    # -- the games the mods were written for (game_history.py)
 
     @staticmethod
-    def _bisection_history() -> Path:
-        """Where every game the mods were written for is kept, over matches (JSON lines)."""
+    def _game_history() -> Path:
+        """Where every game the mods were written for is kept, over matches (JSON
+        lines). The folder keeps its first name: earlier games are in it."""
         return state_dir() / "bisect" / "history.jsonl"
 
     @staticmethod
@@ -1555,29 +1464,14 @@ class WadAlignBackend:
         return state_dir() / "bisect" / "pending.json"
 
     def _record_pending_game(self) -> None:
-        from .bisect import record_pending
+        from .game_history import record_pending
 
         if self.final_dir is None:
             return
         try:
-            record_pending(self._pending_game(), self._bisection_history(), self.final_dir)
+            record_pending(self._pending_game(), self._game_history(), self.final_dir)
         except Exception as e:  # noqa: BLE001 - a record never stops the mods
             log.warning(f"[BACKEND] Could not record the last game: {e}")
-
-    def _forget_pending_game(self) -> None:
-        try:
-            self._pending_game().unlink()
-        except OSError:
-            pass
-
-    def _champion_wads(self, package: Path) -> List[str]:
-        """The champion WADs *package* has files for (lowercase names)."""
-        from ..wadalign.mods import package_wads
-
-        if self.final_dir is None:
-            return []
-        champions = self.final_dir / "Champions"
-        return [name.lower() for name in package_wads(package) if (champions / name).is_file()]
 
     def _has_champion_files(self, package: Path) -> bool:
         """Whether *package* has files for a champion's WAD (Champions/Ashe.wad.client,
@@ -1594,8 +1488,6 @@ class WadAlignBackend:
         no later reconnect applies this selection again"""
         self._last_applied = None
         self._reconnects = 0
-        self._bisection = None
-        self._last_written = []
 
     def leftover_games(self) -> FrozenSet[ProcessId]:
         """The game processes of earlier games (those Rose applied a patch to)

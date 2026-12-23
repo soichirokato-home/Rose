@@ -8,6 +8,7 @@ import threading
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
 from injection.core import backend as backend_module
@@ -915,69 +916,28 @@ class ReconnectTests(BackendCase):
         self.assertTrue(self.backend.reapply_for_reconnect(lambda: True, status=broken))
         self.backend.store.apply.assert_called_once()
 
-    def test_a_bisection_gives_each_reconnect_half_of_the_suspects(self):
-        from injection.tests.test_bisect import write_log
+    def left_out(self, left_out, partly=None, skins=("camera.fantome",)):
+        """What Troubleshooting is told once the two mods below are applied."""
+        built = SimpleNamespace(skins=list(skins), left_out=left_out, partly=partly or {})
+        with patch.object(backend_module, "report_issue") as report, \
+                patch.object(backend_module, "resolve_issue") as resolve:
+            backend_module._report_left_out([self.mods / "camera.fantome", self.mods / "zoom.fantome"], built)
+        resolve.assert_called_once_with("MODS_LEFT_OUT")  # the game before's goes
+        return [call.args[2] for call in report.call_args_list]
 
-        champions = self.root / "Game" / "DATA" / "FINAL" / "Champions"
-        for c in ("Brand", "Karma", "Zed"):
-            (champions / f"{c}.wad.client").write_bytes(b"RW")
-        with zipfile.ZipFile(self.mods / "guides.fantome", "w") as z:
-            for c in ("Annie", "Brand", "Karma", "Zed"):
-                z.writestr(f"WAD/{c}.wad.client/x.bin", b"x")
-        self.applied_once(("guides.fantome", "camera.fantome"))
-        write_log(self.root, "1", ["Annie", "Brand", "Karma", "Lux"], crashed=True)  # Lux: no file of the mods
-        placing = patch.object(backend_module, "place_and_keep",
-                               return_value=backend_module.KeptPlacement(True, True, [], 0.0))
-        placed_alone = placing.start()
-        self.addCleanup(placing.stop)
-
-        self.assertTrue(self.backend.start_bisection(lambda: True))
-        first = self.built()
-        # Placed and kept first: the reconnect writes what kept placements give
-        self.assertEqual(Path(placed_alone.call_args.args[1]), Path(first[1]))
-        self.assertEqual(first[0], "camera.fantome")
-        self.assertTrue(first[1].endswith("guides-bisect-Annie.fantome"))
-        with zipfile.ZipFile(first[1]) as z:
-            self.assertEqual(z.namelist(), ["WAD/Annie.wad.client/x.bin"])
-
-        write_log(self.root, "2", ["Annie", "Brand", "Karma", "Lux"], crashed=False, loaded=True)
-        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))  # Annie loaded: Brand or Karma
-        self.assertTrue(self.built()[1].endswith("guides-bisect-Brand.fantome"))
-
-        write_log(self.root, "3", ["Annie", "Brand", "Karma", "Lux"], crashed=True)
-        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))  # Brand crashed it: done
-        self.assertEqual(self.backend._bisection.suspects, ["Brand"])
-        last = self.built()  # the game to play: every champion's mods but Brand's
-        self.assertEqual(last[0], "camera.fantome")
-        with zipfile.ZipFile(last[1]) as z:
-            self.assertEqual(sorted(z.namelist()), ["WAD/Annie.wad.client/x.bin", "WAD/Karma.wad.client/x.bin"])
-
-        write_log(self.root, "4", ["Annie", "Brand", "Karma", "Lux"], crashed=False, loaded=True)
-        self.assertTrue(self.backend.reapply_for_reconnect(lambda: True))  # after it: no champion's mods
-        self.assertEqual(self.built(), ["camera.fantome"])
-
-        # Every game of it is kept, for reading many matches together
-        history = [json.loads(line) for line in
-                   (self.root / "state" / "bisect" / "history.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([(g.get("note"), g["tested"], g["crashed_loading"]) for g in history], [
-            ("start", ["Annie", "Brand", "Karma"], True),
-            (None, ["Annie"], False),
-            (None, ["Brand"], True),
-            ("all but the found", ["Annie", "Karma"], False)])
-        self.assertEqual(history[0]["roster"][0], {"champion": "Annie", "skin": 0})
-        # Each game's mods as written for it: the camera beside the champions' test
-        self.assertEqual(sorted(history[0]["mods"]), ["camera.fantome", "guides.fantome"])
-        self.assertEqual(history[1]["mods"], ["camera.fantome", "guides-bisect-Annie.fantome"])
-        self.assertEqual(history[3]["mods"], ["camera.fantome", "guides-bisect-Annie-Karma.fantome"])
-        self.assertNotIn("Someone", json.dumps(history))  # no player's name
-
-        self.backend.forget_last_selection()
-        self.assertIsNone(self.backend._bisection)
+    def test_a_mod_left_out_is_told_with_the_mods_changing_its_files(self):
+        self.assertEqual(self.left_out({"zoom.fantome": ["camera.fantome"]}),
+                         ["Mod not in this game: zoom.fantome (same files as camera.fantome)"])
+        self.assertEqual(self.left_out({}), ["Mod not in this game: zoom.fantome"])  # not ready in time
+        both = ("camera.fantome", "zoom.fantome")
+        self.assertEqual(self.left_out({}, {"zoom.fantome": ["camera.fantome"]}, both),
+                         ["Mod only partly in this game: zoom.fantome (same files as camera.fantome)"])
+        self.assertEqual(self.left_out({}, skins=both), [])
 
     def test_every_game_the_mods_were_written_for_is_recorded_once_the_next_is_written(self):
         from datetime import datetime, timedelta
 
-        from injection.tests.test_bisect import write_log
+        from injection.tests.test_game_history import write_log
 
         self.applied_once()
         started = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%dT%H-%M-%S")

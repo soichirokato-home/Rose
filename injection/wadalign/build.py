@@ -146,11 +146,11 @@ class GameFilesPatched(ValueError):
 
 # ------------------------------------------------------------ payload makers
 
-def pad_prop_exact(raw_bin: bytes, target_size: int, dummy_index: int = 100) -> bytes:
+def pad_prop_exact(raw_bin: bytes, target_size: int) -> bytes:
     """Pad a PROP v3 binary to exact target_size with valid dummy PROP objects.
 
-    The dummies' paths start at *dummy_index*: BINs loaded together (a stub
-    and the parts it links) take different ranges, so no two share an object.
+    The dummies' paths come from the BIN's own bytes: BINs loaded together (a
+    stub and the parts it links, or two mods' placed apart) share no object.
     """
     if len(raw_bin) == target_size:
         return raw_bin
@@ -165,10 +165,15 @@ def pad_prop_exact(raw_bin: bytes, target_size: int, dummy_index: int = 100) -> 
     max_per = overhead + max_str
     k = (need + max_per - 1) // max_per
     rem = need - overhead * k
-    for i in range(k):
+    taken = {pb.object_path(i) for i in range(pb.object_count)}
+    name = xx3(raw_bin) & 0xFFFFFFFF
+    for _ in range(k):
         slen = min(max_str, rem)
         rem -= slen
-        pb.append_dummy(slen, path_index=dummy_index + i)
+        while name in taken or not name:
+            name = (name + 1) & 0xFFFFFFFF
+        taken.add(name)
+        pb.append_dummy(slen, path_hash=name)
     out = pb.to_bytes()
     if len(out) != target_size:
         raise AssertionError(f"padded PROP is {len(out):,} B, expected {target_size:,} B")
@@ -734,6 +739,10 @@ class Patch:
     skins: List[str]  # the packages it holds
     final_dir: str = ""  # the game's DATA/FINAL the WADs are in
     prepared: bool = False  # built ahead, before the threshold
+    # Packages it does not hold, or holds without some of their files -> the
+    # packages that change the same files ([]: another reason, in the log)
+    left_out: Dict[str, List[str]] = field(default_factory=dict)
+    partly: Dict[str, List[str]] = field(default_factory=dict)
 
     @property
     def size(self) -> int:
@@ -821,6 +830,14 @@ def shared_game_index(final_dir: Path, index_dir: Optional[Path]):
         return _GAME_INDEXES[key]
 
 
+class SlotTaken(ValueError):
+    """A package names game files whose slots packages before it (*others*) wrote over."""
+
+    def __init__(self, others: List[str]):
+        super().__init__(f"it names game files {', '.join(others)} wrote over")
+        self.others = others
+
+
 class PatchBuilder:
     """Places skin packages in the game's WADs, all in one patch.
 
@@ -871,6 +888,12 @@ class PatchBuilder:
         self._game_index = None
         self._game_reader = None
         self.skins: List[str] = []
+        self.left_out: Dict[str, List[str]] = {}  # see Patch
+        self.partly: Dict[str, List[str]] = {}
+        self._slot_owner: Dict[Tuple[str, int], str] = {}  # the package writing each file
+        self._host_owner: Dict[int, str] = {}  # the package writing each borrowed Global slot
+        self._held: Set[Tuple[str, int]] = set()  # files of the package being placed that others change
+        self._borrowable: Optional[Tuple[Set[int], Dict[int, int]]] = None
         self._wad_slots: Dict[str, Tuple[dict, Set[int]]] = {}
         self._game_wads: Optional[Dict[str, str]] = None
         self._host_pool = None
@@ -1012,6 +1035,8 @@ class PatchBuilder:
         if self.kept_only:
             return False
         self.map_dependent = False
+        self._held = set()
+        name = Path(package_path).name
         before = (set(self.used_pool), set(self.used_slots), self.map_bin, self.map_rebuilt)
         try:
             from .mods import is_modpkg
@@ -1035,10 +1060,12 @@ class PatchBuilder:
                              "placed as a mod")
             if placed is None:
                 placed = self._place_mod(Path(package_path))
+            needs = self._check_names(placed[0], placed[1] - before[0], Path(package_path))
         except BuildCancelled:
             raise
         except Exception as e:  # noqa: BLE001 - a broken package (zstd, zip, PROP...) leaves only itself out
             log.warning(f"[WADALIGN] Left out {Path(package_path).name}: {type(e).__name__}: {e}")
+            self.left_out[name] = sorted(set(e.others) if isinstance(e, SlotTaken) else self._holders())
             return False
         chunks, used_pool, used_slots, map_bin, *rebuilt = placed
         for wad_path, slot, data in chunks:
@@ -1047,16 +1074,84 @@ class PatchBuilder:
         self.used_slots = used_slots
         self.map_bin = map_bin
         self.map_rebuilt = self.map_rebuilt or bool(rebuilt and rebuilt[0])
-        self.skins.append(Path(package_path).name)
+        self.skins.append(name)
+        held = self._holders()
+        if held:
+            self.partly[name] = held
         if keys:
-            self._keep_placement(keys, tag, chunks, used_pool - before[0], used_slots - before[1], before)
+            self._keep_placement(keys, tag, chunks, used_pool - before[0], used_slots - before[1], before,
+                                 needs, held)
+        self._note_owner(name, chunks, used_slots - before[1], needs)
         return True
+
+    def _holders(self) -> List[str]:
+        """The packages placed before that change files of the one being placed."""
+        return sorted({self._slot_owner[k] for k in self._held if k in self._slot_owner})
+
+    def _borrowable_slots(self) -> Tuple[Set[int], Dict[int, int]]:
+        """Global's slots a package may borrow (path hashes), and the path hash at each offset."""
+        if self._borrowable is None:
+            toc, shared = self._slots(self.global_wad)
+            lent = {r[1] for r in self.host_pool().slots if _wkey(r[3] or self.global_wad) == _wkey(self.global_wad)}
+            self._borrowable = (lent | {ph for _p, ph, _e in self.pool},
+                                {e["off"]: ph for ph, e in toc.items() if e["off"] not in shared})
+        return self._borrowable
+
+    def _hosts_of(self, chunks) -> Set[int]:
+        """The borrowable Global slots *chunks* write (path hashes)."""
+        lent, at = self._borrowable_slots()
+        mine = _wkey(self.global_wad)
+        return {at[s["off"]] for w, s, _d in chunks if _wkey(w) == mine and s["off"] in at} & lent
+
+    def _note_owner(self, label: str, chunks, used_slots, needs: Set[int]) -> None:
+        self._slot_owner.update(dict.fromkeys(used_slots, label))
+        self._host_owner.update(dict.fromkeys(self._hosts_of(chunks), label))
+        # The game's own files it names: no package after it writes over them
+        self.used_pool = self.used_pool | needs
+
+    def _check_names(self, chunks, took: Set[int], path: Optional[Path] = None) -> Set[int]:
+        """Checks, before anything is written, that what the BINs in *chunks*
+        name in borrowable slots is what the game will find there: a file this
+        package wrote or reserved (*took*), or the game's own. ValueError when
+        a name leads nowhere, SlotTaken when an earlier package wrote over a
+        game file it names. The game's own files it names there (path hashes)."""
+        from .mods import _starts_with, hash_offsets, prop_strings, read_mod_files, wanted_hashes
+
+        lent, _at = self._borrowable_slots()
+        hosts, wanted = self._hosts_of(chunks), wanted_hashes(lent)
+
+        def read(chunk) -> Set[int]:
+            _wad, slot, data = chunk
+            if slot.get("type") != 3 or _starts_with(data) != b"PROP":
+                return set()
+            pb = PropBin.parse(decompress(data)).without_padding()
+            raw = pb.to_bytes()
+            links = {path_hash(d.decode("latin1")) for d in pb.dependencies}
+            return ((links | set(prop_strings(raw))) & lent) | {h for _at, h in hash_offsets(raw, wanted)}
+
+        self.check()
+        with ThreadPoolExecutor(max_workers=min(8, max(2, (os.cpu_count() or 2) - 1))) as pool:
+            needs = set().union(*pool.map(read, chunks)) - hosts
+        unknown = needs - took
+        if unknown and path is not None:
+            own: Set[int] = set()
+            for f in read_mod_files(path, self.check):
+                if f.data[:4] == b"PROP":
+                    own |= {path_hash(d.decode("latin1")) for d in PropBin.parse(f.data).dependencies}
+                    own |= set(prop_strings(f.data)) | {h for _at, h in hash_offsets(f.data, wanted)}
+            if unknown - own:
+                raise ValueError(f"a BIN names {min(unknown - own):#018x}, which was not written")
+        lost = needs & set(self._host_owner)
+        if lost:
+            raise SlotTaken(sorted({self._host_owner[ph] for ph in lost}))
+        return needs
 
     def add_kept(self, package_path: Path) -> bool:
         """Place one package from a placement it keeps, or not at all (the
         patch unchanged): nothing is placed anew, so this takes milliseconds
         where add may take seconds. When it edits the map's BIN, the BIN must
         find its slots too."""
+        notes = (dict(self._slot_owner), dict(self._host_owner), dict(self.partly))
         state = (set(self.used_pool), set(self.used_slots),
                  {k: (path, list(chunks)) for k, (path, chunks) in self.chunks_by_wad.items()},
                  self.map_bin, self.map_rebuilt, list(self.skins), self._map_bin_reserved)
@@ -1068,6 +1163,7 @@ class PatchBuilder:
             if edited and self.map_rebuilt and self._place_map_bin() is None:
                 (self.used_pool, self.used_slots, self.chunks_by_wad, self.map_bin, self.map_rebuilt,
                  self.skins, self._map_bin_reserved) = state
+                self._slot_owner, self._host_owner, self.partly = notes
                 return False
             return True
         finally:
@@ -1080,7 +1176,8 @@ class PatchBuilder:
             return ""
         return hashlib.sha1(self.map_bin[3]).hexdigest()[:16]
 
-    def _keep_placement(self, keys: List[str], tag: str, chunks, used_pool, used_slots, before) -> None:
+    def _keep_placement(self, keys: List[str], tag: str, chunks, used_pool, used_slots, before,
+                        needs: Set[int], held: List[str]) -> None:
         """Keep the placement just made, for the next builds: under the
         package's own key when it was made alone on the game's own BIN and
         leaves it alone; else as one of its variants (plans.variant_keys),
@@ -1098,6 +1195,10 @@ class PatchBuilder:
                 meta = {"map_wad": os.path.relpath(self.map_bin[0], self.final_dir).replace(os.sep, "/"),
                         "map_rebuilt": bool(self.map_rebuilt), "bin_before": tag}
                 tables[os.path.abspath(self.map_bin[0])] = index.toc_id(self.map_bin[0])
+            if needs:
+                meta["needs"] = sorted(needs)
+            if held:
+                meta["held"] = list(held)
             tables.setdefault(self.global_wad, index.toc_id(self.global_wad))  # of this game version, whatever it writes
             alone = not before[0] and not before[1] and not tag
             own = keys[0] if self.map_dependent else keys[-1]
@@ -1170,6 +1271,9 @@ class PatchBuilder:
             return False
         if plan.used_pool & self.used_pool or plan.used_slots & self.used_slots:
             return False
+        needs = set(plan.meta.get("needs") or ())
+        if needs & set(self._host_owner):
+            return False  # a package before it wrote over a game file it names
         map_bin = None
         if plan.attachment:
             if plan.meta.get("bin_before", "") != tag or self.map_id is None or not plan.meta.get("map_wad"):
@@ -1196,6 +1300,9 @@ class PatchBuilder:
             self.map_bin = map_bin
             self.map_rebuilt = self.map_rebuilt or bool(plan.meta.get("map_rebuilt"))
         self.skins.append(label)
+        if plan.meta.get("held"):
+            self.partly[label] = [str(o) for o in plan.meta["held"]]
+        self._note_owner(label, plan.chunks, plan.used_slots, needs)
         log.debug(f"[WADALIGN] Placed {label} from its kept placement: {len(plan.chunks)} slot(s)")
         return True
 
@@ -1247,6 +1354,8 @@ class PatchBuilder:
                 break
             except DeferredMisfit as e:
                 log.info(f"[WADALIGN] {path.name}: placed again file by file ({e})")
+            finally:
+                self._held = set(placer.held_by_others)
         return placer.chunks, placer.used_pool, placer.used_slots, placer.map_bin, placer.map_rebuilt
 
     def _place(self, pkg: _Package, label: str):
@@ -1699,6 +1808,11 @@ class PatchBuilder:
         if not placer.place_hosted(map_wad, path_hash(f"data/maps/shipping/map{self.map_id}/map{self.map_id}.bin"),
                                    slot, new_bin):
             return None
+        try:
+            self._check_names(placer.chunks, placer.used_pool - self.used_pool)
+        except ValueError as e:
+            log.warning(f"[WADALIGN] The map BIN: {e}")
+            return None
         took = (placer.used_pool - self.used_pool, placer.used_slots - self.used_slots)
         if kept_key is not None:
             try:
@@ -1774,7 +1888,8 @@ class PatchBuilder:
             with ThreadPoolExecutor(max_workers=min(8, max(2, (os.cpu_count() or 2) - 1))) as pool:
                 wp.slots.extend(pool.map(checked, zip(rows, originals)))
             wads.append(wp)
-        return Patch(wads=wads, skins=list(self.skins), final_dir=str(self.final_dir))
+        return Patch(wads=wads, skins=list(self.skins), final_dir=str(self.final_dir),
+                     left_out=dict(self.left_out), partly=dict(self.partly))
 
 
 def build_patch(packages: List[Path], final_dir: Path, map_id: Optional[int],

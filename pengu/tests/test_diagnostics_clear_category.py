@@ -68,6 +68,13 @@ class DiagnosticsClearCategoryTests(unittest.TestCase):
         self.handler._handle_diagnostics_clear_category({"categories": ["injection_threshold"]})
         self.assertEqual(self.path.read_text(encoding="utf-8").splitlines(), LINES[2:] + late)
 
+    def test_a_mod_left_out_keeps_its_name_for_the_panel(self):
+        """A mod named after the Injection Threshold is no base skin warning either"""
+        text = "Mod not in this game: injection-threshold.fantome (same files as camera.fantome)"
+        self.path.write_text(f"2026-12-23 15:00:00 [MODS_LEFT_OUT] #{SESSION} | {text}\n", encoding="utf-8")
+        (error,) = self.handler._compute_diagnostics_errors()
+        self.assertEqual((error["code"], error["text"]), ("MODS_LEFT_OUT", text))
+
 
 if __name__ == "__main__":
     unittest.main()
